@@ -1180,7 +1180,7 @@
     <div id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle"
         class="fixed inset-0 bg-[color:var(--overlay-bg)] backdrop-blur-sm hidden items-center justify-center p-4 z-[200]">
         <div id="settingsCard" class="card rounded-lg p-5 w-full max-w-3xl shadow-soft max-h-[90vh] overflow-y-auto">
-            <div class="sticky top-[-20px] pt-[20px] -mt-[20px] z-20 bg-[color:var(--surface)] pb-2 space-y-3">
+            <div class="space-y-3">
                 <div class="flex items-center justify-between">
                     <h3 id="settingsTitle" class="modal-title font-display text-lg">Settings</h3>
                     <div class="flex items-center gap-2">
@@ -2241,10 +2241,12 @@ export default {
     <script type="module">
         import { App } from './js/app.js';
         import { toast } from './js/ui/index.js';
+        import { installLearning } from './js/learning-ui.js';
 
         document.addEventListener('DOMContentLoaded', async () => {
             document.body.classList.remove('preinit');
             try {
+                installLearning(App);
                 await App.init();
                 window.__ghostinkStartup?.ready();
             } catch (e) {

@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     authToken: '',
     deckSource: '',
     cardSource: '',
+    settingsSource: '',
     aiProvider: '',
     aiModel: '',
     aiKey: '',

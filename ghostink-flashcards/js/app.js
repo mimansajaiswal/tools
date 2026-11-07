@@ -1441,7 +1441,7 @@ export const App = {
             for (const cardId of cardIds) {
                 const c = this.state.cards.get(cardId);
                 if (!c) continue;
-                if (this.passFilters(c, { context: 'study' }) &&
+                if ((!opts.cardFilter || opts.cardFilter(c)) && this.passFilters(c, { context: 'study' }) &&
                     isSchedulable(c) &&
                     (includeNonDue || this.isDue(c))
                 ) {
@@ -1542,6 +1542,7 @@ export const App = {
                 const newCards = deckCards.filter(c => this.isCardNew(c));
                 const reviewCards = deckCards.filter(c => !this.isCardNew(c));
                 applyOrderForDeck(reviewCards, deck, false);
+                if (opts.oldestFirst) reviewCards.sort((a, b) => this.getCardDueTs(a) - this.getCardDueTs(b));
                 applyOrderForDeck(newCards, deck, true); // Apply separate ordering for new cards
                 reviewBuckets[deckId] = reviewCards.slice(0, reviewLimit);
                 newBuckets[deckId] = newCards.slice(0, newLimit);
@@ -10374,6 +10375,7 @@ export const App = {
             this.renderStatus();
             this.renderGate();
             toast('Sources loaded');
+            await this.refreshSettingsSources?.(dbs);
         } catch (e) {
             toast(e.message);
         } finally {
@@ -10828,22 +10830,22 @@ export const App = {
     },
     loadAISettings() {
         const s = Storage.getSettings();
-        if (s.aiProvider) el('#aiProvider').value = s.aiProvider;
-        if (s.aiModel) el('#aiModel').value = s.aiModel;
+        el('#aiProvider').value = s.aiProvider || '';
+        el('#aiModel').value = s.aiModel || '';
         if (s.aiKey) el('#aiKey').value = s.aiKey;
         const dyUseJudgeAi = s.dyUseJudgeAi === true;
         const dyUseJudgeEl = el('#dyUseJudgeAi');
         if (dyUseJudgeEl) dyUseJudgeEl.checked = dyUseJudgeAi;
-        if (s.dyProvider) el('#dyProvider').value = s.dyProvider;
-        if (s.dyModel) el('#dyModel').value = s.dyModel;
+        el('#dyProvider').value = s.dyProvider || '';
+        el('#dyModel').value = s.dyModel || '';
         if (s.dyKey) el('#dyKey').value = s.dyKey;
         this.state.settings.dyVerified = s.dyVerified || false;
 
         // Load STT settings
-        if (s.sttProvider) el('#sttProvider').value = s.sttProvider;
-        if (s.sttModel) el('#sttModel').value = s.sttModel;
+        el('#sttProvider').value = s.sttProvider || '';
+        el('#sttModel').value = s.sttModel || '';
         if (s.sttKey) el('#sttKey').value = s.sttKey;
-        if (s.sttPrompt) el('#sttPrompt').value = s.sttPrompt;
+        el('#sttPrompt').value = s.sttPrompt || '';
 
         this.state.settings.sttVerified = s.sttVerified || false;
         this.state.settings.sttPermissionWarmed = s.sttPermissionWarmed || false;
@@ -11053,7 +11055,8 @@ export const App = {
             }
             return out;
         };
-        const prompt = applyTemplate(promptTemplate, { question, answer, user: ans });
+        const prompt = applyTemplate(promptTemplate, { question, answer, user: ans })
+            + (this.learningContext?.(this.state.selectedCard) || '');
         const provider = this.state.settings.aiProvider || 'openai';
         const model = this.state.settings.aiModel || (provider === 'anthropic' ? 'claude-3-haiku-20240307' : provider === 'gemini' ? 'gemini-1.5-flash-latest' : 'gpt-4o-mini');
         try {

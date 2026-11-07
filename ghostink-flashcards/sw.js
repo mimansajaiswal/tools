@@ -1,4 +1,4 @@
-const CACHE_VERSION = 20;
+const CACHE_VERSION = 21;
 const CACHE_NAME = `ghostink-cache-v${CACHE_VERSION}`;
 const CACHE_PREFIX = 'ghostink-cache-';
 
@@ -23,6 +23,9 @@ const LOCAL_ASSETS = [
   './icons/apple-touch-icon.png',
   './css/styles.css',
   './js/app.js',
+  './js/learning.js',
+  './js/learning-ui.js',
+  './js/settings-sync.js',
   './js/config.js',
   './js/storage.js',
   './js/api.js',
