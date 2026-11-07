@@ -15,9 +15,9 @@ const modalStack = [];
 
 const handleTabKey = (e) => {
     if (e.key !== 'Tab' || !activeModal) return;
-    const focusables = activeModal.querySelectorAll(
+    const focusables = [...activeModal.querySelectorAll(
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    );
+    )].filter(element => element.getClientRects().length > 0);
     if (focusables.length === 0) {
         e.preventDefault();
         return;

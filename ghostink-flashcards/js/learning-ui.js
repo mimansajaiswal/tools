@@ -5,13 +5,14 @@ import { DAY_NAMES, studyDate, normalizeLearning, isDayOff, nextStudyDate, inRec
 import { el, escapeHtml, parseSrsConfig } from './config.js';
 import { toast } from './ui/index.js';
 
-const button = 'px-3 py-2 rounded-lg border border-card text-sm hover:bg-surface-strong';
-const input = 'w-full rounded-lg border border-card bg-surface px-3 py-2 text-sm';
+const button = 'learning-button';
+const input = 'learning-input';
 const h = value => escapeHtml(String(value ?? ''));
 const option = (value, label) => `<option value="${h(encodeURIComponent(value))}">${h(label)}</option>`;
 
 function graphDiagram(nodes) {
     if (!nodes.size) return '';
+    const narrow = window.matchMedia('(max-width: 640px)').matches;
     const depth = new Map();
     const level = key => {
         if (depth.has(key)) return depth.get(key);
@@ -20,13 +21,17 @@ function graphDiagram(nodes) {
         depth.set(key, value); return value;
     };
     const rows = new Map(), positions = new Map();
-    for (const node of nodes.values()) {
-        const col = level(node.key), row = rows.get(col) || 0;
+    const hasEdges = [...nodes.values()].some(node => node.prerequisites.some(key => nodes.has(key)));
+    let ordinal = 0;
+    const ordered = [...nodes.values()].sort((a, b) => level(a.key) - level(b.key));
+    for (const node of ordered) {
+        const col = narrow ? 0 : hasEdges ? level(node.key) : ordinal++ % 3, row = rows.get(col) || 0;
         positions.set(node.key, { x: 12 + col * 220, y: 12 + row * 86 }); rows.set(col, row + 1);
     }
-    const width = 208 + Math.max(...depth.values()) * 220, height = 24 + Math.max(...rows.values()) * 86;
+    const width = (narrow ? 240 : 208) + Math.max(...rows.keys()) * 220, height = 24 + Math.max(...rows.values()) * 86;
     const edges = [...nodes.values()].flatMap(node => node.prerequisites.filter(key => positions.has(key)).map(key => {
         const from = positions.get(key), to = positions.get(node.key);
+        if (narrow) return `<path d="M ${from.x + 180} ${from.y + 28} H 222 V ${to.y + 28} H ${to.x + 180}" fill="none" stroke="var(--text-muted)" marker-end="url(#concept-arrow)"/>`;
         return `<path d="M ${from.x + 180} ${from.y + 28} C ${from.x + 200} ${from.y + 28}, ${to.x - 20} ${to.y + 28}, ${to.x} ${to.y + 28}" fill="none" stroke="var(--text-muted)" marker-end="url(#concept-arrow)"/>`;
     })).join('');
     return `<div class="overflow-auto rounded-lg border border-card p-2" style="max-height:320px"><svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" role="img" aria-label="Concept graph. Arrows point from prerequisites to the concepts they unlock."><defs><marker id="concept-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="var(--text-muted)"/></marker></defs>${edges}${[...nodes.values()].map(node => {
@@ -100,11 +105,11 @@ export function installLearning(app) {
     };
 
     // A separate modal keeps diagnostics out of the scheduler and the active study session.
-    el('#openSettings').insertAdjacentHTML('beforebegin', `<button id="openLearning" class="${button}" aria-label="Open learning map">Learning map</button>`);
+    el('#openSettings').insertAdjacentHTML('beforebegin', `<button id="openLearning" class="learning-toolbar-button" data-tip="Learning map" aria-label="Open learning map"><i data-lucide="git-fork" class="w-4 h-4"></i></button>`);
     document.body.insertAdjacentHTML('beforeend', `
-        <div id="learningModal" role="dialog" aria-modal="true" aria-labelledby="learningTitle" class="modal-overlay hidden fixed inset-0 z-[90] bg-black/50 items-center justify-center p-3">
-            <div class="card rounded-lg p-4 sm:p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto space-y-5">
-                <div class="flex justify-between items-center gap-3"><h2 id="learningTitle" class="font-display text-xl">Learning map</h2><button id="closeLearning" class="${button}">Close</button></div>
+        <div id="learningModal" role="dialog" aria-modal="true" aria-labelledby="learningTitle" class="hidden">
+            <div class="learning-shell card">
+                <div class="learning-heading"><div><span class="learning-eyebrow">YOUR STUDY PLAN</span><h2 id="learningTitle" class="font-display">Learning map</h2></div><button id="closeLearning" aria-label="Close learning map" class="learning-close"><i data-lucide="x" class="w-4 h-4"></i></button></div>
                 <p class="text-sm text-sub">Each card tag is a concept within its deck. Add prerequisites, check what you know, and plan time off.</p>
                 <section class="space-y-3"><h3 class="font-semibold">Time off</h3>
                     <div id="offDayChoices" class="flex flex-wrap gap-3">${DAY_NAMES.map(day => `<label class="text-sm flex gap-1 items-center"><input type="checkbox" value="${day}" aria-label="${day} off">${day}</label>`).join('')}</div>
@@ -132,6 +137,49 @@ export function installLearning(app) {
             </div>
         </div>`);
 
+    const shell = el('#learningModal .learning-shell');
+    shell.querySelector(':scope > p').remove();
+    const [schedulePane, mapPane, coachPane] = shell.querySelectorAll(':scope > section');
+    const panels = { map: mapPane, schedule: schedulePane, coach: coachPane };
+    shell.querySelector('.learning-heading').insertAdjacentHTML('afterend', `<div class="learning-navigation" role="tablist" aria-label="Learning tools"><button id="learning-tab-map" role="tab" data-learning-panel="map" aria-controls="learning-panel-map" aria-selected="true">Knowledge map</button><button id="learning-tab-schedule" role="tab" data-learning-panel="schedule" aria-controls="learning-panel-schedule" aria-selected="false" tabindex="-1">Schedule</button><button id="learning-tab-coach" role="tab" data-learning-panel="coach" aria-controls="learning-panel-coach" aria-selected="false" tabindex="-1">AI coach</button></div><div class="learning-content"></div>`);
+    const content = shell.querySelector('.learning-content');
+    for (const [key, pane] of Object.entries(panels)) {
+        pane.id = `learning-panel-${key}`; pane.classList.add('learning-pane');
+        pane.setAttribute('role', 'tabpanel'); pane.setAttribute('aria-labelledby', `learning-tab-${key}`);
+        pane.hidden = key !== 'map'; content.append(pane);
+    }
+    const tabs = [...shell.querySelectorAll('[data-learning-panel]')];
+    const selectPanel = key => {
+        tabs.forEach(tab => { const selected = tab.dataset.learningPanel === key; tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1; });
+        Object.entries(panels).forEach(([name, pane]) => pane.hidden = name !== key);
+        content.scrollTop = 0;
+    };
+    tabs.forEach((tab, index) => {
+        tab.onclick = () => selectPanel(tab.dataset.learningPanel);
+        tab.onkeydown = event => {
+            const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+            if (!step) return;
+            event.preventDefault(); const next = tabs[(index + step + tabs.length) % tabs.length]; selectPanel(next.dataset.learningPanel); next.focus();
+        };
+    });
+    mapPane.querySelector('h3').textContent = 'Knowledge and prerequisites';
+    const mapHelp = mapPane.querySelector('p');
+    mapHelp.insertAdjacentHTML('beforebegin', '<p class="learning-intro">See how your concepts connect, then check what you already know.</p>');
+    mapHelp.outerHTML = `<details class="learning-help"><summary>How knowledge checks work</summary><p>${mapHelp.textContent}</p></details>`;
+    const skipLabel = el('#skipFluent').closest('label');
+    skipLabel.classList.add('learning-option'); mapPane.append(skipLabel);
+    const targetFields = el('#conceptTarget').closest('.grid');
+    targetFields.insertAdjacentHTML('beforebegin', '<details id="learningPrerequisites" class="learning-help"><summary>Edit prerequisites</summary><div class="learning-prerequisite-fields"></div></details>');
+    el('#learningPrerequisites .learning-prerequisite-fields').append(targetFields, el('#addPrerequisite'));
+    schedulePane.querySelector('h3').textContent = 'Plan your study week';
+    schedulePane.querySelector('h3').insertAdjacentHTML('afterend', '<p class="learning-intro">Choose your days off. Ease back into reviews after a break.</p><label class="learning-field-label">Weekly days off</label>');
+    schedulePane.querySelector('p.text-xs').innerHTML = 'Reviews wait for your next study day. After a vacation, new cards pause for a week while your daily cap spreads out the backlog.';
+    el('#recoveryLimit').closest('label').classList.add('learning-recovery-field');
+    el('#saveTimeOff').classList.add('learning-primary'); el('#askCoach').classList.add('learning-primary'); el('#applyCoach').classList.add('learning-primary');
+    el('#addPrerequisite').classList.add('learning-primary');
+    coachPane.querySelector('h3').textContent = 'Review your study settings';
+    coachPane.querySelector('p').textContent = 'Review your recent learning and get a suggestion for your daily workload. You choose which changes to apply.';
+
     let vacations = [], diagnostic = null, proposal = null;
     const renderVacations = () => {
         el('#vacationList').innerHTML = vacations.map((v, i) => `<div class="flex items-center justify-between gap-2"><span>${h(v.start)} to ${h(v.end)}</span><button class="${button}" data-remove-vacation="${i}">Remove</button></div>`).join('');
@@ -146,11 +194,11 @@ export function installLearning(app) {
         el('#conceptTarget').innerHTML = options;
         el('#conceptPrerequisite').innerHTML = options;
         el('#knowledgeGraph').innerHTML = nodes.size ? [...nodes.values()].map(node => `
-            <article class="rounded-lg border border-card p-3 space-y-2">
+            <article class="learning-concept-row">
                 <div class="flex flex-wrap items-center justify-between gap-2"><div><strong>${h(node.name)}</strong> <span class="text-xs text-muted">${h(node.deckName)} · ${node.cards.length} cards</span></div><span class="text-sm">${node.fluent ? 'Fluent' : node.blocked ? 'Prerequisites needed' : 'Ready to check'}</span></div>
                 <p class="text-xs text-muted">${node.reviews} reviews · ${node.misses} Again/Hard ratings</p>
                 ${node.prerequisites.map(key => `<div class="text-xs flex justify-between items-center gap-2"><span>← Requires ${h(nodes.get(key)?.name || 'missing concept')}</span><button data-remove-edge="${h(encodeURIComponent(JSON.stringify([node.key, key])))}" class="${button}">Remove link</button></div>`).join('')}
-                <div class="flex flex-wrap gap-2"><button data-diagnose="${h(encodeURIComponent(node.key))}" class="${button}">Check knowledge</button><button data-reset-diagnostic="${h(encodeURIComponent(node.key))}" class="${button}">Reset diagnostic</button></div>
+                <div class="learning-concept-actions"><button data-diagnose="${h(encodeURIComponent(node.key))}" class="${button}">Check knowledge</button>${learning().diagnostics[node.key] ? `<button data-reset-diagnostic="${h(encodeURIComponent(node.key))}" class="learning-text-button">Reset check</button>` : ''}</div>
             </article>`).join('') : '<p class="text-sm text-muted">Add tags to your cards to build a learning map. Concepts with fewer than three independent questions can be practised, but cannot be marked fluent.</p>';
         el('#knowledgeGraph').querySelectorAll('[data-diagnose]').forEach(btn => btn.onclick = () => startDiagnostic(decodeURIComponent(btn.dataset.diagnose)));
         el('#knowledgeGraph').querySelectorAll('[data-reset-diagnostic]').forEach(btn => btn.onclick = () => {
@@ -166,7 +214,11 @@ export function installLearning(app) {
         el('#learningScheduleStatus').textContent = isDayOff(next) ? 'Today is a day off. Scheduled study resumes on your next study day.'
             : inRecovery(next) ? `Vacation recovery: up to ${next.recoveryLimit} reviews per day. New cards resume after the recovery week.` : 'Your regular study schedule is active.';
     };
+    window.addEventListener('resize', () => {
+        if (!el('#learningModal').classList.contains('hidden')) el('#knowledgeDiagram').innerHTML = graphDiagram(graph());
+    });
     el('#openLearning').onclick = () => {
+        selectPanel('map');
         const value = learning();
         el('#offDayChoices').querySelectorAll('input').forEach(box => box.checked = value.offDays.includes(box.value));
         vacations = value.vacations.map(v => ({ ...v })); renderVacations();
