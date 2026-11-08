@@ -38,3 +38,5 @@ FSRS weight fitting remains in Edit deck. The coach uses the existing schedulers
 ## Verification
 
 Run `node --test tests/ghostink-learning.test.mjs tests/state-machines.test.cjs` from the repository root. The learning tests cover calendar boundaries, diagnostics, prerequisite cycles, credential exclusion, settings conflicts, in-flight edits, and AI proposal validation.
+
+Responsive QA covers 320×568, 360×800, 390×844, 430×932, 639×800, 640×800, 767×900, 768×1024, 1023×768, 1024×768, 1440×900, 1920×1080, and 844×390. The in-app browser checks Map, Schedule, and Coach in both themes, including form widths, navigation, scrolling, graph reflow, and error alignment. Interaction checks at phone, tablet, and desktop sizes cover diagnostics, prerequisite editing, schedule persistence, settings read-back, AI proposal application, and keyboard navigation. These use isolated cards and simulated Notion/AI responses; viewport checks do not replace tests on physical devices or other browser engines.

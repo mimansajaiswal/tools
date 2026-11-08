@@ -162,6 +162,12 @@
 #knowledgeGraph .learning-concept-row strong { font-family: var(--font-display); font-size: 14px; font-weight: 500; }
 .learning-concept-row > div:first-child > span { font-size: 10px; color: var(--accent); background: var(--accent-soft); padding: 3px 7px; border-radius: var(--radius-md); }
 .learning-concept-row .learning-concept-actions { display: flex; gap: 12px; align-items: center; }
+.learning-concept-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px 16px; }
+.learning-concept-identity { min-width: 0; }
+.learning-concept-identity strong { display: block; overflow-wrap: anywhere; }
+.learning-concept-meta { display: block; color: var(--text-muted); font-size: 10px; line-height: 1.6; margin-top: 4px; overflow-wrap: anywhere; }
+.learning-concept-status { align-self: start; white-space: nowrap; }
+.learning-inline-error { color: var(--danger-soft-text); background: var(--danger-soft-bg); padding: 10px 12px; border-radius: var(--radius-md); margin-top: 12px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .learning-concept-row > p { font-size: 10px; }
 .learning-option { padding-top: 12px; color: var(--text-sub); }
 .learning-option input { accent-color: var(--accent); }
@@ -187,6 +193,11 @@
     .learning-content { padding: 20px; }
     .learning-toolbar-button { padding: 6px; }
     #knowledgeDiagram > div { max-height: 340px !important; }
+    #knowledgeDiagram svg { max-width: 100%; height: auto; }
+}
+@media (max-width: 480px) {
+    .learning-concept-heading { grid-template-columns: minmax(0, 1fr); }
+    .learning-concept-status { justify-self: start; }
 }
 
 html,
@@ -1427,10 +1438,16 @@ body.preinit {
     display: flex;
     align-items: center;
     gap: 8px;
+    max-width: min(420px, calc(100vw - 24px));
 }
+
+#toast.hidden { display: none; }
 
 .toast-message {
     flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
 }
 
 .toast-close {
@@ -1445,6 +1462,12 @@ body.preinit {
     border-radius: 4px;
     opacity: 0.7;
     transition: opacity 0.15s, background 0.15s;
+    flex-shrink: 0;
+    align-self: flex-start;
+}
+
+@media (max-width: 640px) {
+    #toast { left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); width: auto; }
 }
 
 .toast-close:hover {
@@ -1606,6 +1629,17 @@ html[data-theme="dark"] .shortcut-key {
     color: var(--text-main);
     border-color: var(--pill-border);
     box-shadow: inset 0 0 0 1px var(--pill-border);
+}
+
+@media (max-width: 360px) {
+    #tabBar .tab-btn {
+        flex: 1;
+        min-width: 0;
+        justify-content: center;
+        padding-inline: .6rem;
+        font-size: .75rem;
+        gap: .25rem;
+    }
 }
 
 .tab-content {

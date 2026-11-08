@@ -171,6 +171,9 @@ export function installLearning(app) {
     const targetFields = el('#conceptTarget').closest('.grid');
     targetFields.insertAdjacentHTML('beforebegin', '<details id="learningPrerequisites" class="learning-help"><summary>Edit prerequisites</summary><div class="learning-prerequisite-fields"></div></details>');
     el('#learningPrerequisites .learning-prerequisite-fields').append(targetFields, el('#addPrerequisite'));
+    el('#addPrerequisite').insertAdjacentHTML('afterend', '<p id="prerequisiteError" class="learning-inline-error hidden" role="alert"></p>');
+    const clearPrerequisiteError = () => { el('#prerequisiteError').textContent = ''; el('#prerequisiteError').classList.add('hidden'); };
+    for (const id of ['conceptTarget', 'conceptPrerequisite']) el('#' + id).addEventListener('change', clearPrerequisiteError);
     schedulePane.querySelector('h3').textContent = 'Plan your study week';
     schedulePane.querySelector('h3').insertAdjacentHTML('afterend', '<p class="learning-intro">Choose your days off. Ease back into reviews after a break.</p><label class="learning-field-label">Weekly days off</label>');
     schedulePane.querySelector('p.text-xs').innerHTML = 'Reviews wait for your next study day. After a vacation, new cards pause for a week while your daily cap spreads out the backlog.';
@@ -195,7 +198,7 @@ export function installLearning(app) {
         el('#conceptPrerequisite').innerHTML = options;
         el('#knowledgeGraph').innerHTML = nodes.size ? [...nodes.values()].map(node => `
             <article class="learning-concept-row">
-                <div class="flex flex-wrap items-center justify-between gap-2"><div><strong>${h(node.name)}</strong> <span class="text-xs text-muted">${h(node.deckName)} · ${node.cards.length} cards</span></div><span class="text-sm">${node.fluent ? 'Fluent' : node.blocked ? 'Prerequisites needed' : 'Ready to check'}</span></div>
+                <div class="learning-concept-heading"><div class="learning-concept-identity"><strong>${h(node.name)}</strong><span class="learning-concept-meta">${h(node.deckName)} · ${node.cards.length} ${node.cards.length === 1 ? 'card' : 'cards'}</span></div><span class="learning-concept-status">${node.fluent ? 'Fluent' : node.blocked ? 'Needs prerequisites' : 'Ready to check'}</span></div>
                 <p class="text-xs text-muted">${node.reviews} reviews · ${node.misses} Again/Hard ratings</p>
                 ${node.prerequisites.map(key => `<div class="text-xs flex justify-between items-center gap-2"><span>← Requires ${h(nodes.get(key)?.name || 'missing concept')}</span><button data-remove-edge="${h(encodeURIComponent(JSON.stringify([node.key, key])))}" class="${button}">Remove link</button></div>`).join('')}
                 <div class="learning-concept-actions"><button data-diagnose="${h(encodeURIComponent(node.key))}" class="${button}">Check knowledge</button>${learning().diagnostics[node.key] ? `<button data-reset-diagnostic="${h(encodeURIComponent(node.key))}" class="learning-text-button">Reset check</button>` : ''}</div>
@@ -251,12 +254,17 @@ export function installLearning(app) {
     };
     el('#skipFluent').onchange = () => save({ ...learning(), skipFluent: el('#skipFluent').checked });
     el('#addPrerequisite').onclick = () => {
+        clearPrerequisiteError();
         try {
             const target = decodeURIComponent(el('#conceptTarget').value), prerequisite = decodeURIComponent(el('#conceptPrerequisite').value);
             if (!target || !prerequisite) throw new Error('Add card tags first.');
             const next = learning(); next.prerequisites[target] = [...(next.prerequisites[target] || []), prerequisite];
             save(next); renderGraph();
-        } catch (e) { error(e); }
+        } catch (e) {
+            el('#prerequisiteError').textContent = e.message;
+            el('#prerequisiteError').classList.remove('hidden');
+            el('#prerequisiteError').scrollIntoView({ block: 'nearest' });
+        }
     };
 
     const startDiagnostic = key => {
