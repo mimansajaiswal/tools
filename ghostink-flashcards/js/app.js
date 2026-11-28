@@ -9,6 +9,7 @@ import {
     MIN_PULL_INTERVAL_MS,
     MIN_PUSH_INTERVAL_MS,
     fsrsW,
+    fsrs7W,
     DEFAULT_DESIRED_RETENTION,
     MAX_INTERVAL,
     DAY_START_HOUR,
@@ -56,6 +57,8 @@ import {
 } from './srs.js';
 
 import { runFsrsOptimization } from './fsrs-optimizer.js';
+import { scheduleRwkv, checkRwkvService, rwkvServiceUrl } from './rwkv.js';
+import { browserRwkvStatus, installBrowserRwkv, checkBrowserRwkv } from './rwkv-browser.js';
 
 import {
     NotionMapper,
@@ -1950,6 +1953,8 @@ export const App = {
                 reviewHistory: Array.isArray(c.reviewHistory) ? c.reviewHistory : [],
                 srsState,
                 fsrs: {
+                    ...srsState.fsrs,
+                    ...c.fsrs,
                     difficulty: c.fsrs?.difficulty ?? srsState.fsrs.difficulty,
                     stability: c.fsrs?.stability ?? srsState.fsrs.stability,
                     retrievability: c.fsrs?.retrievability ?? srsState.fsrs.retrievability,
@@ -2077,7 +2082,7 @@ export const App = {
             dynamicContext: false,
             dyAiPrompt: '',
             orderMode: 'none',
-            srsConfig: parseSrsConfig(null, algorithm)
+            srsConfig: parseSrsConfig({ fsrs: { model: 'fsrs7' } }, algorithm)
         };
     },
     newCard(deckId, name, back, type) {
@@ -3339,7 +3344,7 @@ export const App = {
  <button class="edit-deck-btn p-1 rounded hover:bg-accent-soft text-accent" data-deck-id="${d.id}" title="Edit deck">
  <i data-lucide="edit-2" class="w-3.5 h-3.5 pointer-events-none"></i>
  </button>
- <span class="tag-pill text-[11px] px-2 py-1 rounded-full bg-[color:var(--surface-strong)] text-[color:var(--text-main)] border border-[color:var(--card-border)]">${d.algorithm}</span>
+ <span class="tag-pill text-[11px] px-2 py-1 rounded-full bg-[color:var(--surface-strong)] text-[color:var(--text-main)] border border-[color:var(--card-border)]">${d.algorithm === 'FSRS' ? ({ fsrs6: 'FSRS 6', fsrs7: 'FSRS 7', rwkv: 'RWKV' }[d.srsConfig?.fsrs?.model || 'fsrs6']) : d.algorithm}</span>
  </div>
  </div>
  <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[color:var(--text-sub)]">
@@ -3654,6 +3659,10 @@ export const App = {
                 if (previewBadge) previewBadge.classList.toggle('hidden', !session.noScheduleChanges);
             }
             createIconsInScope(studyCardSection || document.body);
+            if (session.currentIndex >= session.cardQueue.length) {
+                this.renderSessionComplete();
+                return;
+            }
         } else {
             // No session - show settings, hide session bar, study card, and notes
             if (studySettingsCard) studySettingsCard.classList.remove('hidden');
@@ -3991,6 +4000,9 @@ export const App = {
         const learning = learningOverride || base.learning;
         return {
             fsrs: {
+                ...(card.fsrs?.model7 ? { model7: card.fsrs.model7 } : {}),
+                ...(card.fsrs?.rwkv ? { rwkv: card.fsrs.rwkv } : {}),
+                ...(card.fsrs?.resetAt ? { resetAt: card.fsrs.resetAt } : {}),
                 difficulty: card.fsrs?.difficulty ?? base.fsrs.difficulty,
                 stability: card.fsrs?.stability ?? base.fsrs.stability,
                 retrievability: card.fsrs?.retrievability ?? base.fsrs.retrievability
@@ -5461,8 +5473,10 @@ export const App = {
                 const bucket = easeBuckets.find(b => ease >= b.min && ease <= b.max);
                 if (bucket) bucket.value += 1;
             }
-            if (alg === 'FSRS' && card.fsrs?.difficulty) {
-                const diff = card.fsrs.difficulty;
+            const model = deck?.srsConfig?.fsrs?.model || 'fsrs6';
+            const memory = model === 'fsrs7' ? card.fsrs?.model7 : card.fsrs;
+            if (alg === 'FSRS' && model !== 'rwkv' && memory?.difficulty) {
+                const diff = memory.difficulty;
                 const bucket = diffBuckets.find(b => diff >= b.min && diff <= b.max);
                 if (bucket) bucket.value += 1;
             }
@@ -6224,8 +6238,9 @@ export const App = {
     },
 
     openDeckModal(deck) {
+        if (this.state.optimizing?.active) return toast('Wait for optimization to finish');
         if (!this.isReady()) { this.openSettings(); return; }
-        this.state.editingDeck = deck || null;
+        this.state.editingDeck = deck ? structuredClone(deck) : null;
         el('#deckModalTitle').textContent = deck ? 'Edit deck' : 'New deck';
         el('#deckNameInput').value = deck?.name ?? '';
         const algo = deck?.algorithm || 'SM-2';
@@ -6277,28 +6292,67 @@ export const App = {
         const easyDaysInput = el('#deckEasyDays');
         if (easyDaysInput) easyDaysInput.value = (srsConfig.easyDays || []).join(', ');
 
-        // Populate FSRS params
-        const paramsField = el('#fsrsParamsField');
         const paramsInput = el('#deckFsrsParams');
-        const retentionInput = el('#deckFsrsDesiredRetention');
-        const optimizeBtn = el('#optimizeFsrsBtn');
-        if (paramsInput) {
-            paramsInput.value = (srsConfig.fsrs?.weights || fsrsW).join(', ');
-        }
-        if (retentionInput) {
-            retentionInput.value = (srsConfig.fsrs?.retention ?? DEFAULT_DESIRED_RETENTION).toFixed(2);
-        }
-        if (optimizeBtn) {
-            optimizeBtn.onclick = async () => {
-                const current = this.state.editingDeck;
-                if (!current || current.algorithm !== 'FSRS') return toast('Switch to FSRS first');
-                if (!current.id) return toast('Save the deck first');
-                await this.optimizeFsrsWeightsForDeck(current);
-            };
-        }
-        if (paramsField) {
-            paramsField.classList.toggle('hidden', algo !== 'FSRS');
-        }
+        const modelInput = el('#deckMemoryModel');
+        modelInput.value = deck ? (srsConfig.fsrs.model || 'fsrs6') : 'fsrs7';
+        const drafts = { fsrs6: srsConfig.fsrs.weights.join(', '), fsrs7: (srsConfig.fsrs.weights7 || fsrs7W).join(', ') };
+        let previousModel = modelInput.value;
+        const showModel = () => {
+            const model = modelInput.value;
+            el('#fsrsWeightsFields').classList.toggle('hidden', model === 'rwkv');
+            el('#rwkvFields').classList.toggle('hidden', model !== 'rwkv');
+            el('#fsrsWeightsLabel').textContent = model === 'fsrs7' ? 'FSRS 7 weights (34 numbers)' : 'FSRS 6 weights (21 numbers)';
+            paramsInput.value = drafts[model] || '';
+        };
+        modelInput.onchange = () => {
+            drafts[previousModel] = paramsInput.value;
+            previousModel = modelInput.value;
+            showModel();
+        };
+        showModel();
+        const runtimeInput = el('#deckRwkvMode');
+        runtimeInput.value = srsConfig.fsrs.model === 'rwkv' ? (srsConfig.fsrs.rwkvMode || 'service') : 'browser';
+        const showRuntime = () => {
+            el('#rwkvBrowserFields').classList.toggle('hidden', runtimeInput.value !== 'browser');
+            el('#rwkvServiceFields').classList.toggle('hidden', runtimeInput.value !== 'service');
+        };
+        runtimeInput.onchange = showRuntime;
+        showRuntime();
+        const deviceStatus = el('#rwkvDeviceStatus');
+        const describeModel = info => info ? `Model installed on this device (${info.checkpoint.slice(0, 12)}).` : 'Import the browser model once on each device.';
+        deviceStatus.textContent = 'Checking this device…';
+        browserRwkvStatus().then(info => { deviceStatus.textContent = describeModel(info); }).catch(error => { deviceStatus.textContent = error.message; });
+        el('#deckRwkvModelFile').onchange = async event => {
+            const file = event.target.files[0];
+            if (!file) return;
+            this.state.rwkvInstalling = true;
+            event.target.disabled = true;
+            deviceStatus.textContent = 'Installing model and offline runtime…';
+            try {
+                const info = await installBrowserRwkv(file);
+                deviceStatus.textContent = describeModel(info);
+            } catch (error) { deviceStatus.textContent = error.message; }
+            finally { this.state.rwkvInstalling = false; event.target.disabled = false; event.target.value = ''; }
+        };
+        el('#deckFsrsDesiredRetention').value = String(srsConfig.fsrs.retention);
+        el('#deckRwkvEndpoint').value = srsConfig.fsrs.rwkvEndpoint || 'http://127.0.0.1:8766';
+        el('#testRwkvBtn').onclick = async () => {
+            const button = el('#testRwkvBtn');
+            button.disabled = true;
+            try {
+                const info = await checkRwkvService(el('#deckRwkvEndpoint').value.trim());
+                el('#rwkvStatus').textContent = `Ready: ${info.model} (${info.checkpoint.slice(0, 12)})`;
+            } catch (error) {
+                el('#rwkvStatus').textContent = error.message;
+            } finally { button.disabled = false; }
+        };
+        el('#optimizeFsrsBtn').onclick = async () => {
+            const current = this.state.editingDeck;
+            if (!current?.id) return toast('Save the deck first');
+            if (el('#deckAlgoInput').value !== 'FSRS') return toast('Switch to FSRS first');
+            await this.optimizeFsrsWeightsForDeck(current);
+        };
+        el('#fsrsParamsField').classList.toggle('hidden', algo !== 'FSRS');
 
         el('#archiveDeckBtn').classList.toggle('hidden', !deck);
         const modal = el('#deckModal');
@@ -6340,6 +6394,7 @@ export const App = {
 
         const optimizeBtn = el('#optimizeFsrsBtn');
         if (optimizeBtn) optimizeBtn.disabled = true;
+        el('#deckMemoryModel').disabled = true;
         this.state.optimizing = { active: true, deckId: deck.id, startedAt: Date.now() };
 
         const startedOnline = navigator.onLine;
@@ -6366,7 +6421,8 @@ export const App = {
         if (startedOnline) window.addEventListener('offline', offlineHandler);
 
         try {
-            const start = constrainWeights(Array.isArray(deck.srsConfig?.fsrs?.weights) && deck.srsConfig.fsrs.weights.length === 21 ? deck.srsConfig.fsrs.weights : fsrsW);
+            const model = el('#deckMemoryModel').value;
+            const start = this.readFsrsWeightsFromModal(model);
             showLoading('Optimizing FSRS weights...', `Using ${cardCount} cards (~${totalEvents} reviews)`, cancelOptimization);
             setLoadingProgress(0, `0% • iter 0`);
             await new Promise(r => setTimeout(r, 0));
@@ -6417,7 +6473,7 @@ export const App = {
             const rounded = result.bestWeights.map(n => +n.toFixed(4));
             // Update modal fields (user still presses Save to persist/sync).
             deck.srsConfig = parseSrsConfig(deck.srsConfig || null, deck.algorithm);
-            deck.srsConfig.fsrs.weights = rounded;
+            deck.srsConfig.fsrs[el('#deckMemoryModel').value === 'fsrs7' ? 'weights7' : 'weights'] = rounded;
             const paramsInput = el('#deckFsrsParams');
             if (paramsInput) paramsInput.value = rounded.join(', ');
             const bestLossLabel = Number.isFinite(result.bestLoss) ? result.bestLoss.toFixed(4) : 'n/a';
@@ -6430,6 +6486,7 @@ export const App = {
         } finally {
             hideLoading();
             if (optimizeBtn) optimizeBtn.disabled = false;
+            el('#deckMemoryModel').disabled = false;
             this.state.optimizing = { active: false, deckId: null, startedAt: null };
             window.removeEventListener('beforeunload', beforeUnload);
             if (startedOnline) window.removeEventListener('offline', offlineHandler);
@@ -6440,13 +6497,31 @@ export const App = {
         if (deck) this.openDeckModal(deck);
     },
     closeDeckModal() {
+        if (this.state.rwkvInstalling) return toast('Wait for the RWKV model installation to finish');
+        if (this.state.optimizing?.active) return toast('Wait for optimization to finish');
         focusTrap.detach();
         el('#deckModal').classList.add('hidden');
         el('#deckModal').classList.remove('flex');
     },
+    readFsrsWeightsFromModal(model) {
+        const count = model === 'fsrs7' ? 34 : 21;
+        const raw = el('#deckFsrsParams').value.trim();
+        if (!raw) return [...(model === 'fsrs7' ? fsrs7W : fsrsW)];
+        let weights;
+        if (raw.startsWith('[') || raw.startsWith('{')) {
+            const parsed = JSON.parse(raw);
+            weights = Array.isArray(parsed) ? parsed : parsed.weights;
+        } else weights = raw.split(/[,;\s]+/).filter(Boolean).map(Number);
+        if (!Array.isArray(weights) || weights.length !== count || !weights.every(Number.isFinite)) {
+            throw new Error(`FSRS ${model === 'fsrs7' ? 7 : 6} requires exactly ${count} finite weights`);
+        }
+        return constrainWeights(weights);
+    },
     async saveDeckFromModal() {
+        if (this.state.rwkvInstalling) return toast('Wait for the RWKV model installation to finish');
         const wasDynamic = this.state.editingDeck?.dynamicContext === true;
-        const d = this.state.editingDeck || this.newDeck('', 'SM-2');
+        if (this.state.optimizing?.active) return toast('Wait for optimization to finish');
+        const d = structuredClone(this.state.editingDeck || this.newDeck('', 'SM-2'));
         const prevAlgorithm = d.algorithm || 'SM-2';
         d.name = el('#deckNameInput').value || d.name || 'Untitled deck';
         d.algorithm = el('#deckAlgoInput').value || 'SM-2';
@@ -6476,32 +6551,34 @@ export const App = {
         if (easyDays.trim()) srsConfig.easyDays = toList(easyDays).map(d => d.slice(0, 3));
 
         if (d.algorithm === 'FSRS') {
-            const rawRetention = el('#deckFsrsDesiredRetention')?.value?.trim() || '';
-            const rawParams = el('#deckFsrsParams')?.value?.trim() || '';
-            if (rawRetention) {
-                srsConfig.fsrs.retention = clampRetention(parseFloat(rawRetention)) || DEFAULT_DESIRED_RETENTION;
-            }
-            if (rawParams) {
-                let weights = null;
-                if (rawParams.trim().startsWith('{') || rawParams.trim().startsWith('[')) {
-                    try {
-                        const parsed = JSON.parse(rawParams);
-                        if (Array.isArray(parsed)) weights = parsed;
-                        else if (parsed && Array.isArray(parsed.weights)) weights = parsed.weights;
-                    } catch (_) { }
+            srsConfig.fsrs.model = el('#deckMemoryModel').value;
+            const retentionText = el('#deckFsrsDesiredRetention').value.trim();
+            const retention = retentionText ? Number(retentionText) : DEFAULT_DESIRED_RETENTION;
+            if (!Number.isFinite(retention) || retention < 0.01 || retention > 0.99) return toast('Retention must be between 0.01 and 0.99');
+            srsConfig.fsrs.retention = retention;
+            try {
+                if (srsConfig.fsrs.model === 'rwkv') {
+                    srsConfig.fsrs.rwkvMode = el('#deckRwkvMode').value;
+                    if (srsConfig.fsrs.rwkvMode === 'browser') {
+                        const info = await checkBrowserRwkv();
+                        srsConfig.fsrs.rwkvCheckpoint = info.checkpoint;
+                    } else {
+                        srsConfig.fsrs.rwkvEndpoint = rwkvServiceUrl(el('#deckRwkvEndpoint').value.trim());
+                        await checkRwkvService(srsConfig.fsrs.rwkvEndpoint);
+                    }
+                } else {
+                    srsConfig.fsrs[srsConfig.fsrs.model === 'fsrs7' ? 'weights7' : 'weights'] = this.readFsrsWeightsFromModal(srsConfig.fsrs.model);
                 }
-                if (!weights) {
-                    const nums = rawParams.split(/[^0-9\.\-]+/).map(n => parseFloat(n)).filter(n => Number.isFinite(n));
-                    if (nums.length >= 21) weights = nums.slice(0, 21);
-                }
-                if (weights) srsConfig.fsrs.weights = constrainWeights(weights);
-            }
+            } catch (error) { return toast(error.message); }
         }
         d.srsConfig = srsConfig;
 
-        if (!this.state.editingDeck) this.state.decks.push(d);
         d.updatedInApp = true;
         await Storage.put('decks', d);
+        const deckIndex = this.state.decks.findIndex(deck => deck.id === d.id);
+        if (deckIndex >= 0) this.state.decks[deckIndex] = d;
+        else this.state.decks.push(d);
+        if (this.state.selectedDeck?.id === d.id) this.state.selectedDeck = d;
         this.queueOp({ type: 'deck-upsert', payload: d });
         if (d.dynamicContext && !wasDynamic) {
             await this.normalizeDyContextRootsForDeck(d.id);
@@ -6620,6 +6697,7 @@ export const App = {
                 };
                 // Reset FSRS parameters with proper initial values
                 card.fsrs = {
+                    resetAt: new Date().toISOString(),
                     stability: initStability(weights, 'good'),
                     difficulty: initDifficulty(weights, 'good'),
                     dueDate: null,
@@ -8674,6 +8752,7 @@ export const App = {
             const alg = deck?.algorithm || 'SM-2';
 
             const srsConfig = parseSrsConfig(deck?.srsConfig || null, alg);
+            const reviewedAt = new Date();
 
             let handledLearning = false;
 
@@ -8691,7 +8770,19 @@ export const App = {
 
             } else {
 
-                card.fsrs = SRS.fsrs(card, ratingKey, srsConfig.fsrs?.weights, srsConfig.fsrs?.retention);
+                const model = srsConfig.fsrs.model || 'fsrs6';
+                if (model === 'rwkv') {
+                    const now = reviewedAt;
+                    const duration = Math.max(0, Math.min(600000, now.getTime() - (this.state.cardShownAt || now.getTime())));
+                    card.fsrs = await scheduleRwkv([...this.state.cards.values()], card, ratingKey, srsConfig.fsrs, duration, now);
+                    const days = card.fsrs.intervalDays;
+                    card.fsrs.dueDate = days < 1 ? new Date(now.getTime() + Math.max(60, days * 86400) * 1000).toISOString() : SRS.getDueDate(days);
+                    delete card.fsrs.intervalDays;
+                } else if (model === 'fsrs7') {
+                    card.fsrs = SRS.fsrs7(card, ratingKey, srsConfig.fsrs.weights7 || fsrs7W, srsConfig.fsrs.retention, reviewedAt);
+                } else {
+                    card.fsrs = SRS.fsrs(card, ratingKey, srsConfig.fsrs.weights, srsConfig.fsrs.retention);
+                }
 
                 card.fsrs.dueDate = this.adjustDueDateForEasyDays(card.fsrs.dueDate, srsConfig.easyDays);
 
@@ -8749,7 +8840,7 @@ export const App = {
 
             card.srsState = this.buildSrsState(card, learning);
 
-            const now = new Date();
+            const now = reviewedAt;
 
             const nowMs = now.getTime();
 
@@ -8790,7 +8881,7 @@ export const App = {
             card.srsState = previousState.srsState;
             card.leech = previousState.leech;
             card.suspended = previousState.suspended ? 1 : 0;
-            toast('Rating failed, please try again');
+            toast(e.message || 'Rating failed, please try again');
             this.setRatingEnabled(true);
         } finally {
             this.state.ratingPending = false;
@@ -11330,7 +11421,11 @@ export const App = {
         }
 
         const hasCard = !!this.state.selectedCard;
-        const inSession = !!this.state.session;
+        const inSession = !!this.state.session && this.state.session.currentIndex < this.state.session.cardQueue.length;
+        if (!inSession) {
+            for (const selector of ['#mobileFabCluster', '#fabPreRevealActions', '#joystickContainer']) el(selector)?.classList.add('hidden');
+            return;
+        }
         const revealed = this.state.answerRevealed;
         const revisionMode = normalizeRevisionMode(el('#revisionMode')?.value);
         const isAiMode = revisionMode === REVISION_MODE_AI;

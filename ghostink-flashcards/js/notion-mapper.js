@@ -538,7 +538,6 @@ export const NotionMapper = {
         const srsConfig = parseSrsConfigText(srsConfigRaw, algorithm);
         const hasFsrs = !!(srsConfigObj && typeof srsConfigObj === 'object' && 'fsrs' in srsConfigObj);
         const srsConfigMismatch = !srsConfigError && srsConfigObj && (
-            (algorithm !== 'FSRS' && hasFsrs) ||
             (algorithm === 'FSRS' && !hasFsrs)
         );
         const aiPromptRaw = richTextToString(props['AI Revision Prompt']);
@@ -587,12 +586,7 @@ export const NotionMapper = {
             easyInterval: normalizedSrsConfig.easyInterval,
             easyDays: normalizedSrsConfig.easyDays
         };
-        if (algorithm === 'FSRS') {
-            srsPayload.fsrs = {
-                retention: normalizedSrsConfig.fsrs?.retention ?? DEFAULT_DESIRED_RETENTION,
-                weights: normalizedSrsConfig.fsrs?.weights || fsrsW
-            };
-        }
+        srsPayload.fsrs = normalizedSrsConfig.fsrs;
         return {
             'Deck Name': { title: markdownToNotionRichText(deck.name) },
             'SRS Algorithm': { select: { name: algorithm } },
@@ -639,6 +633,7 @@ export const NotionMapper = {
             srsState.learning.due = null;
         }
         const fsrs = {
+            ...srsState.fsrs,
             difficulty: srsState.fsrs.difficulty ?? initDifficulty(fsrsW, 'good'),
             stability: srsState.fsrs.stability ?? initStability(fsrsW, 'good'),
             retrievability: srsState.fsrs.retrievability ?? 0.9,
@@ -712,6 +707,9 @@ export const NotionMapper = {
         const lastReview = (deckAlgorithm === 'FSRS' ? card.fsrs?.lastReview : card.sm2?.lastReview) || card.fsrs?.lastReview || card.sm2?.lastReview || null;
         const lastRating = (deckAlgorithm === 'FSRS' ? card.fsrs?.lastRating : card.sm2?.lastRating) || card.fsrs?.lastRating || card.sm2?.lastRating || null;
         const srsState = parseSrsState(card.srsState || null);
+        if (card.fsrs?.model7) srsState.fsrs.model7 = card.fsrs.model7;
+        if (card.fsrs?.rwkv) srsState.fsrs.rwkv = card.fsrs.rwkv;
+        if (card.fsrs?.resetAt) srsState.fsrs.resetAt = card.fsrs.resetAt;
         srsState.fsrs.difficulty = card.fsrs?.difficulty ?? srsState.fsrs.difficulty;
         srsState.fsrs.stability = card.fsrs?.stability ?? srsState.fsrs.stability;
         srsState.fsrs.retrievability = card.fsrs?.retrievability ?? srsState.fsrs.retrievability;

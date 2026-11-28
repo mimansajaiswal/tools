@@ -265,7 +265,7 @@
                             </div>
                             <div class="flex items-center gap-2">
                                 <i data-lucide="brain" class="w-3.5 h-3.5 text-accent shrink-0"></i>
-                                <span>SM-2 & FSRS v6</span>
+                                <span>SM-2, FSRS 7 & RWKV</span>
                             </div>
                             <div class="flex items-center gap-2">
                                 <i data-lucide="mic" class="w-3.5 h-3.5 text-accent shrink-0"></i>
@@ -1825,15 +1825,23 @@ export default {
                     </div>
                 </div>
                 <div id="fsrsParamsField" class="hidden">
+                    <label for="deckMemoryModel" class="text-xs text-sub">Memory model</label>
+                    <select id="deckMemoryModel" class="w-full rounded-lg border border-card bg-[var(--surface)] px-3 py-2 mb-2">
+                        <option value="fsrs7">FSRS 7</option>
+                        <option value="fsrs6">FSRS 6 (existing parameters)</option>
+                        <option value="rwkv">RWKV-Curve (experimental)</option>
+                    </select>
+                    <p class="text-[10px] text-muted mb-2">Model changes keep current due dates. FSRS 7 rebuilds memory from review history on the next review. Your FSRS 6 weights remain stored.</p>
                     <div class="grid grid-cols-2 gap-3 items-end">
                         <div>
-                            <label class="text-xs text-sub">FSRS desired retention</label>
+                            <label class="text-xs text-sub">Desired retention</label>
                             <input id="deckFsrsDesiredRetention" type="number" step="0.01" min="0.01" max="0.99"
                                 class="w-full rounded-lg border border-card bg-[var(--surface)] px-3 py-2 text-xs font-mono"
                                 placeholder="0.90">
                         </div>
                     </div>
-                    <label class="text-xs text-sub mt-2 block">FSRS v6 weights (21 numbers)</label>
+                    <div id="fsrsWeightsFields">
+                    <label id="fsrsWeightsLabel" for="deckFsrsParams" class="text-xs text-sub mt-2 block">FSRS 7 weights (34 numbers)</label>
                     <textarea id="deckFsrsParams" rows="2"
                         class="w-full rounded-lg border border-card bg-[var(--surface)] px-3 py-2 text-xs font-mono"
                         placeholder="0.212, 1.2931, ..."></textarea>
@@ -1846,6 +1854,28 @@ export default {
                     </div>
                     <p class="text-[10px] text-muted mt-1">Leave retention empty to use 0.90. Leave weights
                         empty to use defaults. These sync via the Notion “SRS Config” property.</p>
+                    </div>
+                    <div id="rwkvFields" class="hidden mt-2">
+                        <label for="deckRwkvMode" class="text-xs text-sub">Run RWKV</label>
+                        <select id="deckRwkvMode" class="w-full rounded-lg border border-card bg-[var(--surface)] px-3 py-2 mb-2">
+                            <option value="browser">On this device</option>
+                            <option value="service">Local service (desktop)</option>
+                        </select>
+                        <div id="rwkvBrowserFields">
+                            <label for="deckRwkvModelFile" class="text-xs text-sub">Import browser model (.onnx)</label>
+                            <input id="deckRwkvModelFile" type="file" accept=".onnx" class="w-full text-xs mt-1">
+                            <p id="rwkvDeviceStatus" role="status" class="text-xs text-sub mt-2"></p>
+                            <p class="text-[10px] text-muted mt-2">Import the converted model once per device while online. Reviews then run on this device, including offline. RWKV inference sends no review history to a service. The model file is stored on this device and does not sync through Notion.</p>
+                        </div>
+                        <div id="rwkvServiceFields" class="hidden">
+                        <label for="deckRwkvEndpoint" class="text-xs text-sub">RWKV service URL</label>
+                        <input id="deckRwkvEndpoint" type="url" class="w-full rounded-lg border border-card bg-[var(--surface)] px-3 py-2 text-xs" placeholder="http://127.0.0.1:8766">
+                        <button id="testRwkvBtn" type="button" class="mt-2 px-3 py-2 rounded-lg bg-accent-soft text-accent text-xs">Test connection</button>
+                        <p id="rwkvStatus" role="status" class="text-xs text-sub mt-1"></p>
+                        <p class="text-[10px] text-muted mt-2">Requires the Ghostink RWKV service and a pretrained SRS checkpoint on this device. Review times, ratings, durations, and card/deck IDs are sent to this service when you study. The service must be running to schedule a review.</p>
+                        </div>
+                        <a href="./rwkv-service/README.md" target="_blank" rel="noopener" class="text-xs text-accent underline">RWKV setup instructions</a>
+                    </div>
                 </div>
             </div>
             <div class="flex justify-end gap-2 mt-4">

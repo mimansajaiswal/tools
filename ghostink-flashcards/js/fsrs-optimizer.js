@@ -268,9 +268,9 @@ export const runFsrsOptimization = async ({
 
             const ak = a0 / Math.pow(k + 1, alpha);
             const ck = c0 / Math.pow(k + 1, gamma);
-            const delta = new Array(21);
-            const scale = new Array(21);
-            for (let i = 0; i < 21; i++) {
+            const delta = new Array(w.length);
+            const scale = new Array(w.length);
+            for (let i = 0; i < w.length; i++) {
                 delta[i] = rng() < 0.5 ? -1 : 1;
                 scale[i] = Math.abs(w[i]) + 1;
             }
@@ -284,8 +284,8 @@ export const runFsrsOptimization = async ({
                 continue;
             }
 
-            const gHat = new Array(21);
-            for (let i = 0; i < 21; i++) {
+            const gHat = new Array(w.length);
+            for (let i = 0; i < w.length; i++) {
                 const denom = 2 * ck * delta[i] * scale[i];
                 gHat[i] = (lossPlus - lossMinus) / denom;
             }

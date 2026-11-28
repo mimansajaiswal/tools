@@ -3,6 +3,9 @@
  * Core constants, timing intervals, and utility functions.
  */
 
+import { constrainFsrs7Weights } from './fsrs7.js';
+export { fsrs7W } from './fsrs7.js';
+
 // Sync timing intervals
 export const SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes background tick
 export const MIN_PULL_INTERVAL_MS = 3 * 60 * 1000; // pull at most every 3 minutes
@@ -67,6 +70,7 @@ export const DEFAULT_SRS_CONFIG = {
     easyInterval: '4d',
     easyDays: [],
     fsrs: {
+        model: 'fsrs6',
         retention: DEFAULT_DESIRED_RETENTION,
         weights: fsrsW.slice()
     }
@@ -103,8 +107,14 @@ export const parseSrsConfig = (raw, algorithm = 'SM-2') => {
     out.easyDays = normalizeDays(obj.easyDays);
 
     const fsrs = obj.fsrs || {};
+    // Unversioned decks retain the v6 scheduler and their existing weights.
+    out.fsrs.model = ['fsrs6', 'fsrs7', 'rwkv'].includes(fsrs.model) ? fsrs.model : 'fsrs6';
     out.fsrs.retention = clampRetention(fsrs.retention ?? out.fsrs.retention);
     out.fsrs.weights = constrainWeights(fsrs.weights || out.fsrs.weights);
+    if (fsrs.weights7) out.fsrs.weights7 = constrainFsrs7Weights(fsrs.weights7);
+    if (fsrs.rwkvEndpoint) out.fsrs.rwkvEndpoint = String(fsrs.rwkvEndpoint);
+    if (fsrs.rwkvMode) out.fsrs.rwkvMode = fsrs.rwkvMode === 'browser' ? 'browser' : 'service';
+    if (typeof fsrs.rwkvCheckpoint === 'string') out.fsrs.rwkvCheckpoint = fsrs.rwkvCheckpoint;
 
     // If algorithm is FSRS, learning config is still stored but ignored during scheduling.
     return out;
@@ -130,6 +140,9 @@ export const parseSrsState = (raw) => {
     out.fsrs.difficulty = num(obj.fsrs?.difficulty, out.fsrs.difficulty);
     out.fsrs.stability = num(obj.fsrs?.stability, out.fsrs.stability);
     out.fsrs.retrievability = num(obj.fsrs?.retrievability, out.fsrs.retrievability);
+    if (obj.fsrs?.model7) out.fsrs.model7 = structuredClone(obj.fsrs.model7);
+    if (obj.fsrs?.rwkv) out.fsrs.rwkv = structuredClone(obj.fsrs.rwkv);
+    if (Number.isFinite(Date.parse(obj.fsrs?.resetAt))) out.fsrs.resetAt = obj.fsrs.resetAt;
 
     out.sm2.easeFactor = num(obj.sm2?.easeFactor, out.sm2.easeFactor);
     out.sm2.interval = num(obj.sm2?.interval, out.sm2.interval);
@@ -227,6 +240,7 @@ export const clampRetention = (r) => {
 };
 
 export const constrainWeights = (w) => {
+    if (Array.isArray(w) && w.length === 34) return constrainFsrs7Weights(w);
     // Handle non-array input
     if (!Array.isArray(w)) {
         console.warn('constrainWeights: received non-array input, using defaults');

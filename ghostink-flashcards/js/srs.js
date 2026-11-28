@@ -1,6 +1,6 @@
 /**
  * GhostInk Flashcards - SRS Module
- * Spaced Repetition System algorithms: FSRS v6 and SM-2.
+ * Spaced repetition algorithms: FSRS 7, legacy FSRS 6, and SM-2.
  */
 
 import {
@@ -14,6 +14,7 @@ import {
     clampRetention,
     constrainWeights
 } from './config.js';
+import { constrainFsrs7Weights, replayFsrs7, simulateFsrs7Review, fsrs7Interval, schedulingHistory } from './fsrs7.js';
 
 // FSRS v6 helpers (Pure functions accepting weights 'w')
 export const getDecay = (w) => -w[20];
@@ -114,9 +115,25 @@ export const detectCardType = (name = '', back = '') => {
 
 /**
  * SRS (Spaced Repetition System) algorithms for flashcard scheduling.
- * Contains implementations of FSRS v6 and SM-2 algorithms.
+ * Contains implementations of FSRS 7, legacy FSRS 6, and SM-2.
  */
 export const SRS = {
+    fsrs7(card, rating, weights, retention = DEFAULT_DESIRED_RETENTION, now = new Date()) {
+        const w = constrainFsrs7Weights(weights);
+        const state = replayFsrs7(schedulingHistory(card), w);
+        if (!Number.isFinite(state.lastReviewTs) && (card.fsrs?.lastReview || card.sm2?.lastReview)) {
+            throw new Error('FSRS 7 needs review history for this card. Restore its history or keep FSRS 6.');
+        }
+        const result = simulateFsrs7Review(state, now.getTime(), ratingsMap[rating], w);
+        const interval = fsrs7Interval(w, result.nextState, retention);
+        return {
+            ...card.fsrs,
+            model7: result.nextState,
+            lastRating: rating,
+            lastReview: now.toISOString(),
+            dueDate: interval < 1 ? new Date(now.getTime() + Math.max(60, interval * 86400) * 1000).toISOString() : SRS.getDueDate(interval)
+        };
+    },
     /**
      * Calculate due date set to 4:00 AM of the target day.
      * Prevents schedule creep by aligning reviews to start-of-day.
@@ -144,7 +161,18 @@ export const SRS = {
      */
     fsrs(card, rating, customWeights = null, desiredRetention = DEFAULT_DESIRED_RETENTION) {
         const now = new Date();
+        const resetAt = card.fsrs?.resetAt;
         const w = customWeights && customWeights.length === 21 ? customWeights : fsrsW;
+        if (card.fsrs?.model7 || card.fsrs?.rwkv) {
+            let state = { lastReviewTs: null };
+            const history = [...schedulingHistory(card)].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+            for (const event of history) {
+                const result = simulateFsrsReviewAtTs(state, Date.parse(event.at), normalizeRatingCode(event.rating), w);
+                if (result) state = result.nextState;
+            }
+            if (!Number.isFinite(state.lastReviewTs)) throw new Error('Restore review history before switching back to FSRS 6');
+            card = { ...card, fsrs: { ...state, lastReview: new Date(state.lastReviewTs).toISOString() } };
+        }
         const ratingName = rating;
         const lastD = card.fsrs?.difficulty ?? initDifficulty(w, 'good');
         const lastS = card.fsrs?.stability ?? initStability(w, 'good');
@@ -172,6 +200,7 @@ export const SRS = {
         }
         const intervalDays = nextInterval(w, newS, desiredRetention);
         return {
+            ...(resetAt ? { resetAt } : {}),
             difficulty: newD,
             stability: newS,
             retrievability: retr,
@@ -237,6 +266,7 @@ export const SRS = {
 // FSRS optimization helpers
 export const simulateFsrsReviewAtTs = (state, ts, ratingCode, w) => {
     if (!Number.isFinite(ts)) return null;
+    if (w.length === 34) return simulateFsrs7Review(state, ts, ratingCode, w);
     const ratingName = ratingCodeToName(ratingCode) || 'good';
     const lastReviewTs = Number.isFinite(state.lastReviewTs) ? state.lastReviewTs : null;
     const isNew = lastReviewTs === null;
@@ -383,6 +413,7 @@ export const fsrsLogLossPreprocessed = (payload, weights) => {
             }
             state.difficulty = sim.nextState.difficulty;
             state.stability = sim.nextState.stability;
+            state.stabilityFast = sim.nextState.stabilityFast;
             state.lastReviewTs = sim.nextState.lastReviewTs;
         }
         offset += len;
@@ -394,6 +425,10 @@ export const fsrsLogLossPreprocessed = (payload, weights) => {
 export const simulateFsrsReviewAt = (state, { at, rating }, w) => {
     const now = new Date(at);
     if (!Number.isFinite(now.getTime())) return null;
+    if (w.length === 34) {
+        const result = simulateFsrs7Review({ ...state, lastReviewTs: state.lastReview ? Date.parse(state.lastReview) : null }, now.getTime(), normalizeRatingCode(rating), w);
+        return { ...result, nextState: { ...result.nextState, lastReview: now.toISOString() } };
+    }
     const ratingName = normalizeRating(rating);
     const lastReview = state.lastReview ? new Date(state.lastReview) : null;
     const isNew = !lastReview;
@@ -464,6 +499,7 @@ export const fsrsLogLoss = (trainingSet, weights) => {
             state.difficulty = sim.nextState.difficulty;
             state.stability = sim.nextState.stability;
             state.lastReview = sim.nextState.lastReview;
+            state.stabilityFast = sim.nextState.stabilityFast;
         }
     }
     if (n === 0) return Number.POSITIVE_INFINITY;
@@ -509,10 +545,12 @@ export const devCheckFsrsParity = (history, weights = fsrsW, epsilon = 1e-6) => 
         schedState.difficulty = simSched.nextState.difficulty;
         schedState.stability = simSched.nextState.stability;
         schedState.lastReview = simSched.nextState.lastReview;
+        schedState.stabilityFast = simSched.nextState.stabilityFast;
 
         optState.difficulty = simOpt.nextState.difficulty;
         optState.stability = simOpt.nextState.stability;
         optState.lastReviewTs = simOpt.nextState.lastReviewTs;
+        optState.stabilityFast = simOpt.nextState.stabilityFast;
     }
     return out;
 };
