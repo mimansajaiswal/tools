@@ -498,7 +498,7 @@
             <div class="flex items-center gap-2">
                 <button id="syncStatus" type="button" data-state="idle" aria-label="Sync status" title="Sync status"
                     class="sync-status status-hint hidden flex-shrink-0"></button>
-                <button onclick="SyncManager.syncCurrentDiary()" title="Refresh Sync" aria-label="Refresh sync"
+                <button onclick="SyncManager.syncCurrentDiary({ fullIndex: true })" title="Refresh Sync" aria-label="Refresh sync"
                     class="border border-oatmeal-dark w-8 h-8 text-earth-metal hover:bg-oatmeal transition-colors flex items-center justify-center">
                     <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                 </button>
@@ -1356,8 +1356,10 @@ export default {
                     gallery. Review dates before saving.</p>
                 <details class="text-[11px] text-earth-metal/60 mt-3">
                     <summary class="cursor-pointer w-fit">About duplicate checks</summary>
-                    <p class="mt-1">Checks this diary on this device and the selected photos. Older imports need a saved
-                        copy or a previous hash to be checked.</p>
+                    <p class="mt-1">Checks original file hashes across this diary's synced history and the selected photos.
+                        Only previews are limited to 25 entries. Hashes from new uploads are saved in Notion and restored
+                        during sync. Checks work offline using the last synced index. Older imports without an original
+                        hash cannot be checked.</p>
                 </details>
             </div>
             <footer class="p-4 sm:p-5 border-t border-oatmeal-dark flex items-center justify-between gap-3">
@@ -1398,6 +1400,7 @@ export default {
     <script>
         const PWA_CACHE_PREFIX = 'photo-chronicles-cache';
         const LOCAL_SYNCED_ENTRY_LIMIT = 25;
+        const PHOTO_INDEX_FULL_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
         const NOTE_RICH_TEXT_CHUNK_SIZE = 1900;
         const NOTE_RICH_TEXT_MAX_CHUNKS = 100;
         const OAUTH_HANDLER_URL = 'https://notion-oauth-handler.mimansa-jaiswal.workers.dev';
@@ -1630,6 +1633,7 @@ export default {
         };
 
         const Storage = {
+            dataRevision: 0,
             getSettings: () => {
                 const fallback = {
                     workerUrl: "",
@@ -1670,6 +1674,7 @@ export default {
             setData: (d) => {
                 d.forEach(diary => PhotoDuplicates.remember(diary));
                 localStorage.setItem('chronicles_data', JSON.stringify(d));
+                Storage.dataRevision++;
             },
             getLastActiveDiaryId: () => localStorage.getItem('chronicles_last_diary'),
             setLastActiveDiaryId: (id) => {
@@ -1799,7 +1804,10 @@ export default {
                     if (idx > -1) {
                         removed = diary.entries[idx];
                         diary.entries.splice(idx, 1);
-                        if (diary.photoIndex) delete diary.photoIndex[removed.id];
+                        if (diary.photoIndex) {
+                            delete diary.photoIndex[removed.id];
+                            if (removed.notionId) delete diary.photoIndex[removed.notionId];
+                        }
                     }
                     Storage.setData(data);
                 }
@@ -1967,7 +1975,9 @@ export default {
                 const data = Storage.getData();
                 const diary = data.find(d => d.id === diaryId);
                 if (diary) {
-                    diary.tags = [...new Set(newTags)];
+                    const tags = [...new Set(newTags)];
+                    if (diary.tags?.length === tags.length && tags.every((tag, index) => tag === diary.tags[index])) return;
+                    diary.tags = tags;
                     Storage.setData(data);
                 }
             },
@@ -2088,7 +2098,7 @@ export default {
                     throw e;
                 }
             },
-            uploadFileContent: async (uploadUrl, fileBlob) => {
+            uploadFileContent: async (uploadUrl, fileBlob, filename) => {
                 const settings = Storage.getSettings();
                 const { authToken, proxyToken } = settings;
                 if (!authToken) throw new Error("Connect to Notion first.");
@@ -2096,12 +2106,15 @@ export default {
                 const fetchUrl = API.requestUrl(uploadUrl, settings);
 
                 const formData = new FormData();
-                formData.append("file", fileBlob, "photo.jpg");
+                formData.append("file", fileBlob, filename);
                 const headers = { 'Authorization': `Bearer ${authToken}`, 'Notion-Version': '2025-09-03' };
                 if (settings.useProxy === true && cleanToken) headers['X-Proxy-Token'] = cleanToken;
 
                 const res = await fetch(fetchUrl.toString(), { method: 'POST', headers, body: formData });
-                if (!res.ok) throw new Error(`Upload Failed`);
+                if (!res.ok) {
+                    const error = await res.json().catch(() => null);
+                    throw new Error(error?.message || `Image upload failed (${res.status}).`);
+                }
                 return await res.json();
             },
             fetchDataSources: async (settings = null) => {
@@ -2131,10 +2144,15 @@ export default {
             tagSyncTimers: new Map(),
             retryTimers: new Map(),
             clientIdPropertyReady: new Set(),
+            photoHashesPropertyReady: new Set(),
+            fullIndexRequests: new Set(),
             isSyncing: false,
             init: () => {
                 SyncManager.statusEl = document.getElementById('syncStatus');
                 window.addEventListener('online', SyncManager.syncAllDiaries);
+                window.addEventListener('storage', event => {
+                    if (event.key === 'chronicles_data' || event.key === null) Storage.dataRevision++;
+                });
                 SyncManager.syncAllDiaries();
             },
             updateUI: (status) => {
@@ -2183,15 +2201,14 @@ export default {
                     })
                     .map((diary) => diary.id);
             },
-            fetchTags: async (silent = false) => {
-                const diaryId = App.state.activeDiaryId;
+            fetchTags: async (silent = false, schema = null, diaryId = App.state.activeDiaryId) => {
                 if (!diaryId) return;
                 const diary = Storage.getData().find(d => d.id === diaryId);
                 if (!diary?.dataSourceId) return;
 
                 try {
                     if (!silent) App.showToast("Fetching tags...", "info");
-                    const res = await API.request('GET', `/data_sources/${diary.dataSourceId}`);
+                    const res = schema || await API.request('GET', `/data_sources/${diary.dataSourceId}`);
                     const properties = res.properties || {};
                     if (properties["Tags"] && properties["Tags"].multi_select) {
                         const options = properties["Tags"].multi_select.options.map(o => o.name);
@@ -2250,9 +2267,10 @@ export default {
                     }
                 });
             },
-            syncCurrentDiary: async () => {
+            syncCurrentDiary: async (options = {}) => {
                 const diaryId = App.state.activeDiaryId;
                 if (!diaryId) return;
+                if (options.fullIndex === true) SyncManager.fullIndexRequests.add(diaryId);
                 await SyncManager.withSyncLock(async () => {
                     await SyncManager.syncDiary(diaryId, { includePull: true, showUi: true });
                 });
@@ -2404,6 +2422,7 @@ export default {
                                 }
                             }
 
+                            const remoteFingerprints = PhotoDuplicates.deserialize(UTILS.plainTextFromRichText(props['Original Photo Hashes']?.rich_text));
                             const syncedEntry = {
                                 id: entryId,
                                 clientEntryId: clientEntryIdFromNotion || existingEntry?.clientEntryId || `entry-${entryId}`,
@@ -2414,15 +2433,12 @@ export default {
                                 tags: getTags(props.Tags),
                                 photoDataURL: localPhotoData,
                                 photoKey: photoKey,
-                                photoFingerprints: existingEntry?.photoFingerprints || Object.values(activeDiary.photoIndex || {}).find(entry => entry.notionId === page.id)?.fingerprints,
+                                photoFingerprints: remoteFingerprints.length
+                                    ? remoteFingerprints
+                                    : existingEntry?.photoFingerprints?.length ? existingEntry.photoFingerprints : activeDiary.photoIndex?.[page.id]?.fingerprints,
                                 synced: true,
                                 deletedLocally: false
                             };
-                            try {
-                                await PhotoDuplicates.fingerprintEntry(syncedEntry);
-                            } catch (error) {
-                                console.warn('Could not index a synced preview', error);
-                            }
 
                             if (localIndex > -1) {
                                 Storage.cleanupReplacedEntryAssets(existingEntry, syncedEntry);
@@ -2436,7 +2452,10 @@ export default {
                         Storage.pruneDiaryEntries(activeDiary, LOCAL_SYNCED_ENTRY_LIMIT);
                         Storage.setData(currentData);
                         App.state.diaries = currentData;
-                        await SyncManager.fetchTags(true);
+                        const fullIndex = options.fullIndex === true || SyncManager.fullIndexRequests.has(diaryId);
+                        const schema = await SyncManager.syncPhotoIndex(diaryId, { full: fullIndex });
+                        if (fullIndex) SyncManager.fullIndexRequests.delete(diaryId);
+                        await SyncManager.fetchTags(true, schema, diaryId);
                     }
                     await SyncManager.syncPendingTags(diaryId);
 
@@ -2461,6 +2480,67 @@ export default {
                         App.renderSidebar();
                     }
                 }
+            },
+            syncPhotoIndex: async (diaryId, options = {}) => {
+                const diary = Storage.getData().find(d => d.id === diaryId);
+                if (!diary?.dataSourceId) return;
+                const lastFull = Date.parse(diary.photoIndexFullSyncedAt);
+                const full = options.full === true || !Number.isFinite(Date.parse(diary.photoIndexWatermark)) ||
+                    !Number.isFinite(lastFull) || Date.now() - lastFull >= PHOTO_INDEX_FULL_SYNC_INTERVAL_MS;
+                const schema = await API.request('GET', `/data_sources/${diary.dataSourceId}`);
+                const query = new URLSearchParams();
+                for (const name of ['Name', 'Date', 'Original Photo Hashes']) {
+                    if (schema.properties?.[name]) query.append('filter_properties', schema.properties[name].id || name);
+                }
+                if (!query.size) throw new Error('Diary properties are unavailable for photo indexing.');
+                const remoteIndex = {};
+                let watermark = full ? null : diary.photoIndexWatermark;
+                let cursor;
+                do {
+                    const response = await API.request('POST', `/data_sources/${diary.dataSourceId}/query?${query}`, {
+                        page_size: 100, ...(cursor ? { start_cursor: cursor } : {}),
+                        sorts: [{ timestamp: 'last_edited_time', direction: 'descending' }],
+                        ...(!full ? { filter: { timestamp: 'last_edited_time', last_edited_time: { on_or_after: diary.photoIndexWatermark } } } : {})
+                    });
+                    if (response.request_status?.type === 'incomplete') throw new Error('Photo history query is incomplete. The previous index has been kept.');
+                    for (const page of response.results) {
+                        // Keep the first page's boundary so edits made during pagination are fetched again.
+                        if (!cursor && Number.isFinite(Date.parse(page.last_edited_time)) && (!watermark || Date.parse(page.last_edited_time) > Date.parse(watermark))) watermark = page.last_edited_time;
+                        if (page.archived || page.in_trash) {
+                            remoteIndex[page.id] = { notionId: page.id, deleted: true };
+                            continue;
+                        }
+                        const props = page.properties || {};
+                        remoteIndex[page.id] = {
+                            notionId: page.id,
+                            title: UTILS.plainTextFromRichText(props.Name?.title) || 'Untitled entry',
+                            date: props.Date?.date?.start || null,
+                            fingerprints: PhotoDuplicates.deserialize(UTILS.plainTextFromRichText(props['Original Photo Hashes']?.rich_text))
+                        };
+                    }
+                    if (response.has_more && (!response.next_cursor || response.next_cursor === cursor)) throw new Error('Photo history pagination did not complete.');
+                    cursor = response.has_more ? response.next_cursor : null;
+                } while (cursor);
+                // Commit only a complete scan, merging with any local saves made while it ran.
+                const data = Storage.getData();
+                const current = data.find(d => d.id === diaryId);
+                if (!current || current.dataSourceId !== diary.dataSourceId) return;
+                const changed = Object.entries(remoteIndex).some(([pageId, remote]) => {
+                    const local = current.photoIndex?.[pageId];
+                    if (remote.deleted) return !!local || current.entries.some(entry => entry.notionId === pageId);
+                    if (!local) return remote.fingerprints.length > 0;
+                    return remote.title !== local.title || remote.date !== local.date ||
+                        (remote.fingerprints.length > 0 && PhotoDuplicates.serialize(remote.fingerprints) !== PhotoDuplicates.serialize(local.fingerprints));
+                });
+                if (!full && !changed && watermark === current.photoIndexWatermark) return schema;
+                const removed = PhotoDuplicates.reconcile(current, remoteIndex, { full });
+                current.photoIndexSyncedAt = UTILS.now();
+                current.photoIndexWatermark = watermark;
+                if (full) current.photoIndexFullSyncedAt = current.photoIndexSyncedAt;
+                Storage.setData(data);
+                removed.forEach(Storage.cleanupEntryAssets);
+                App.state.diaries = data;
+                return schema;
             },
             syncPendingDeletes: async (diaryId) => {
                 const pendingDeletes = Storage.getPendingDeletes(diaryId);
@@ -2553,6 +2633,16 @@ export default {
                     return false;
                 }
             },
+            ensurePhotoHashesProperty: async (dbId) => {
+                if (SyncManager.photoHashesPropertyReady.has(dbId)) return;
+                const schema = await API.request('GET', `/data_sources/${dbId}`);
+                const property = schema.properties?.['Original Photo Hashes'];
+                if (property && property.type !== 'rich_text') throw new Error('Original Photo Hashes must be a text property in Notion.');
+                if (!property) await API.request('PATCH', `/data_sources/${dbId}`, {
+                    properties: { 'Original Photo Hashes': { rich_text: {} } }
+                });
+                SyncManager.photoHashesPropertyReady.add(dbId);
+            },
             findExistingPageByClientEntryId: async (dbId, clientEntryId) => {
                 if (!clientEntryId) return null;
                 try {
@@ -2581,6 +2671,8 @@ export default {
                         "rich_text": [{ "text": { "content": entry.clientEntryId } }]
                     };
                 }
+                const photoHashes = PhotoDuplicates.serialize(entry.photoFingerprints);
+                if (photoHashes) properties['Original Photo Hashes'] = { rich_text: UTILS.toNotionRichText(photoHashes) };
                 if (uploadedFileId) {
                     properties["Files"] = {
                         "files": [{ "type": "file_upload", "file_upload": { "id": uploadedFileId } }]
@@ -2593,18 +2685,18 @@ export default {
                 const clientEntryId = entry.clientEntryId || `entry-${entry.id || UTILS.id()}`;
                 entry.clientEntryId = clientEntryId;
 
+                if (PhotoDuplicates.serialize(entry.photoFingerprints)) await SyncManager.ensurePhotoHashesProperty(dbId);
+
                 const uploadBlob = await App.getUploadBlob(entry);
                 if (uploadBlob) {
-                    try {
-                        const filename = UTILS.buildPhotoFilename(entry.diaryTitle || entry.title, entry.date, 'webp');
-                        const initRes = await API.request('POST', '/file_uploads', {
-                            "object": "file_upload", "filename": filename, "content_type": "image/webp"
-                        });
-                        await API.uploadFileContent(initRes.upload_url, uploadBlob);
-                        uploadedFileId = initRes.id;
-                    } catch (err) {
-                        App.showToast("Image upload failed, saving text.", "error");
-                    }
+                    const extension = { 'image/webp': 'webp', 'image/png': 'png', 'image/jpeg': 'jpg' }[uploadBlob.type];
+                    if (!extension) throw new Error(`Unsupported upload format: ${uploadBlob.type || 'unknown'}.`);
+                    const filename = UTILS.buildPhotoFilename(entry.diaryTitle || entry.title, entry.date, extension);
+                    const initRes = await API.request('POST', '/file_uploads', {
+                        "object": "file_upload", "filename": filename, "content_type": uploadBlob.type
+                    });
+                    await API.uploadFileContent(initRes.upload_url, uploadBlob, filename);
+                    uploadedFileId = initRes.id;
                 }
 
                 const supportsClientId = await SyncManager.ensureClientEntryIdProperty(dbId);
@@ -5344,18 +5436,14 @@ export default {
                     const origin = options.origin || 'file';
                     const [, createdAt] = await Promise.all([decoded, origin === 'file' ? PhotoMetadata.createdAt(file) : Promise.resolve(UTILS.now())]);
                     if (!current()) return;
-                    const duplicateCanvas = BatchEntries.canvas(img, 350 * 350, 350);
-                    const duplicatePreview = await UTILS.canvasToBlob(duplicateCanvas, 0.65);
-                    duplicateCanvas.width = duplicateCanvas.height = 1;
-                    const fingerprint = await PhotoDuplicates.fingerprint(file, duplicatePreview);
-                    await PhotoDuplicates.prepare(diaryId);
+                    const fingerprint = await PhotoDuplicates.fingerprint(file);
                     if (!current()) return;
                     const pending = App.state.segments.flatMap((seg, index) => index !== idx && seg?.fingerprint ? [{ fingerprint: seg.fingerprint, name: `Photo ${index + 1} in this entry` }] : []);
                     const duplicate = PhotoDuplicates.find(fingerprint, diaryId, pending);
                     if (duplicate) {
                         const accepted = await new Promise(resolve => {
                             const opened = App.requestConfirmation({
-                                title: duplicate.kind === 'exact' ? 'Duplicate photo' : 'Matching saved preview',
+                                title: 'Duplicate photo',
                                 message: `${PhotoDuplicates.describe(duplicate)} Add this photo again?`,
                                 accept: 'Add again', cancel: 'Skip photo',
                                 onConfirm: () => resolve(true), onCancel: () => resolve(false)

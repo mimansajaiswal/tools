@@ -1,4 +1,4 @@
-const CACHE_NAME = 'photo-chronicles-cache-v22';
+const CACHE_NAME = 'photo-chronicles-cache-v25';
 const OFFLINE_ASSETS = [
   './',
   './index.html',

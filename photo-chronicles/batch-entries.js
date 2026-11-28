@@ -9,17 +9,32 @@ const BatchEntries = {
         App.openModal('batchModal');
         this.render();
     },
-    async decode(file) {
-        const url = URL.createObjectURL(file);
+    async readCanvas(source, maxPixels, maxSide = Infinity) {
+        // The source is a byte snapshot, independent of the gallery provider.
+        const url = URL.createObjectURL(source);
+        const image = new Image();
         try {
-            return await new Promise((resolve, reject) => {
-                const image = new Image();
-                image.onload = () => resolve(image);
-                image.onerror = () => reject(new Error('Cannot open this photo. Choose a JPEG, PNG or WebP copy.'));
+            await new Promise((resolve, reject) => {
+                image.onload = resolve;
+                image.onerror = () => reject(new Error('Could not read this photo. Remove it and choose it again.'));
                 image.src = url;
             });
+            return this.canvas(image, maxPixels, maxSide);
         } finally {
+            // Release the full-size decode before encoding or opening the next photo.
+            image.onload = image.onerror = null;
+            image.src = '';
             URL.revokeObjectURL(url);
+        }
+    },
+    async encode(source, options) {
+        const canvas = await this.readCanvas(source, options.maxPixels, options.maxSide);
+        try {
+            return options.maxBytes
+                ? await UTILS.compressToLimit(canvas, { maxBytes: options.maxBytes, returnBlob: true })
+                : await UTILS.canvasToBlob(canvas, options.quality);
+        } finally {
+            canvas.width = canvas.height = 1;
         }
     },
     canvas(image, maxPixels, maxSide = Infinity) {
@@ -27,7 +42,12 @@ const BatchEntries = {
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
         canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        try {
+            canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        } catch (error) {
+            canvas.width = canvas.height = 1;
+            throw error;
+        }
         return canvas;
     },
     async select(event) {
@@ -39,24 +59,15 @@ const BatchEntries = {
         const added = files.map(file => ({ id: UTILS.id(), file, date: UTILS.toLocalISO(new Date()), ready: false, error: '', preview: null, url: null, dated: false }));
         session.items.push(...added);
         this.render();
-        try {
-            await PhotoDuplicates.prepare(session.diaryId);
-        } catch (error) {
-            added.forEach(item => { item.error = 'Could not check duplicates. Please choose these photos again.'; });
-            session.reading = false;
-            if (this.session === session) this.render();
-            return;
-        }
         for (const item of added) {
             if (this.session !== session) break;
             if (!session.items.includes(item)) continue;
             try {
                 const createdAt = await PhotoMetadata.createdAt(item.file);
-                const image = await this.decode(item.file);
-                const canvas = this.canvas(image, 350 * 350, 350);
-                const preview = await UTILS.canvasToBlob(canvas, 0.65);
-                const fingerprint = await PhotoDuplicates.fingerprint(item.file, preview);
-                canvas.width = canvas.height = 1;
+                const bytes = await item.file.arrayBuffer();
+                const fingerprint = await PhotoDuplicates.fingerprintBytes(bytes);
+                const source = new Blob([bytes], { type: item.file.type });
+                const preview = await this.encode(source, { maxPixels: 350 * 350, maxSide: 350, quality: 0.65 });
                 if (this.session !== session || !session.items.includes(item)) continue;
                 item.dated = !!createdAt;
                 if (createdAt) item.date = UTILS.toLocalISO(new Date(createdAt));
@@ -67,7 +78,13 @@ const BatchEntries = {
             } catch (error) {
                 item.error = error.message || 'Could not read this photo.';
             }
-            if (this.session === session) this.render();
+            if (this.session === session) {
+                if (session.lookupRevision !== Storage.dataRevision) this.render();
+                else {
+                    this.refreshMatches();
+                    this.updateRow(item);
+                }
+            }
         }
         if (this.session !== session) return;
         session.reading = false;
@@ -76,12 +93,17 @@ const BatchEntries = {
     refreshMatches() {
         const session = this.session;
         if (!session || session.saving) return;
-        const pending = [];
+        if (!session.savedLookup || session.lookupRevision !== Storage.dataRevision) {
+            session.savedLookup = PhotoDuplicates.lookup(session.diaryId);
+            session.lookupRevision = Storage.dataRevision;
+        }
+        const selectedLookup = new Map();
         for (const item of session.items) {
             if (!item.ready) continue;
-            item.duplicate = PhotoDuplicates.find(item.fingerprint, session.diaryId, pending);
+            const hash = PhotoDuplicates.originalHash(item.fingerprint);
+            item.duplicate = session.savedLookup.get(hash) || selectedLookup.get(hash) || null;
             if (!item.duplicate) item.decision = null;
-            if (!item.duplicate || item.decision === 'add') pending.push({ fingerprint: item.fingerprint, name: item.file.name });
+            if (hash && !selectedLookup.has(hash)) selectedLookup.set(hash, { kind: 'exact', title: item.file.name, location: 'this selection' });
         }
     },
     chooseDuplicate(id, decision) {
@@ -139,8 +161,6 @@ const BatchEntries = {
         const row = item => `<div id="batchRow-${item.id}" class="${this.rowClasses(item)}">${this.rowHTML(item)}</div>`;
         document.getElementById('batchPhotoList').innerHTML = this.session.items.filter(item => !item.duplicate).map(row).join('');
         document.getElementById('batchDuplicateList').innerHTML = duplicates.map(row).join('');
-        document.getElementById('batchDuplicates').classList.toggle('hidden', !duplicates.length);
-        document.getElementById('batchDuplicateCount').textContent = `Duplicates (${duplicates.length})`;
         lucide.createIcons();
         this.updateControls();
     },
@@ -149,6 +169,8 @@ const BatchEntries = {
         if (row) {
             row.className = this.rowClasses(item);
             row.innerHTML = this.rowHTML(item);
+            const list = document.getElementById(item.duplicate ? 'batchDuplicateList' : 'batchPhotoList');
+            if (row.parentElement !== list) list.appendChild(row);
         }
         lucide.createIcons();
         this.updateControls();
@@ -174,6 +196,9 @@ const BatchEntries = {
     updateControls() {
         const session = this.session;
         if (!session) return;
+        const duplicates = session.items.filter(item => item.duplicate).length;
+        document.getElementById('batchDuplicates').classList.toggle('hidden', !duplicates);
+        document.getElementById('batchDuplicateCount').textContent = `Duplicates (${duplicates})`;
         const selected = session.items.filter(item => item.ready && (!item.duplicate || item.decision === 'add'));
         const ready = selected.filter(item => Number.isFinite(Date.parse(item.date))).length;
         const skipped = session.items.filter(item => item.ready && item.duplicate && item.decision !== 'add').length;
@@ -239,10 +264,8 @@ const BatchEntries = {
             const photoKey = `entry_${item.id}_preview`;
             const uploadKey = `entry_${item.id}_upload`;
             try {
-                const image = await this.decode(item.file);
-                const canvas = this.canvas(image, App.getMaxUploadPixels());
-                const upload = await UTILS.compressToLimit(canvas, { maxBytes: App.getUploadCapBytes(), returnBlob: true });
-                canvas.width = canvas.height = 1;
+                const source = new Blob([await item.file.arrayBuffer()], { type: item.file.type });
+                const upload = await this.encode(source, { maxPixels: App.getMaxUploadPixels(), maxBytes: App.getUploadCapBytes() });
                 await ImageStore.set(photoKey, item.preview);
                 await ImageStore.set(uploadKey, upload);
                 const date = UTILS.localToUTC(item.date);
