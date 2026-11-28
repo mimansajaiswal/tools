@@ -19,6 +19,7 @@ import {
     displayRating,
     detectCardType
 } from './srs.js';
+import { reviewEntryMeta } from './review-tools.js';
 
 // Rich text chunking for Notion limits
 export const toRichTextChunks = (text) => {
@@ -39,6 +40,9 @@ export const parseSrsConfigText = (raw, algorithm = 'SM-2') => parseSrsConfig(ra
 // Rating code + base36 epoch seconds + '.' + base36 duration milliseconds
 // Rating codes: a=again, h=hard, g=good, e=easy
 // Timestamp: Unix epoch seconds
+// Optional suffix: ~phase:originalRating:base36CorrectionMilliseconds:correctionId.
+const historyPhaseCodes = { new: 'n', learning: 'l', relearning: 'r', review: 'v' };
+const historyPhaseNames = { n: 'new', l: 'learning', r: 'relearning', v: 'review' };
 export const compactReviewHistory = (history) => {
     if (!history || !history.length) return '';
     const ratingCodes = { again: 'a', hard: 'h', good: 'g', easy: 'e' };
@@ -51,7 +55,13 @@ export const compactReviewHistory = (history) => {
         const ts36 = ts.toString(36);
         const durMs = Math.max(0, Math.round(Number(entry.ms || 0)));
         const dur36 = durMs.toString(36);
-        const key = `${code}${ts36}.${dur36}`;
+        const metadata = reviewEntryMeta(entry);
+        const correctedAt = Date.parse(metadata.correctedAt);
+        const fields = [historyPhaseCodes[metadata.phase] || '', ratingCodes[metadata.originalRating] || '',
+            Number.isFinite(correctedAt) ? correctedAt.toString(36) : '', metadata.correctionId ? encodeURIComponent(metadata.correctionId) : ''];
+        while (fields.length && fields.at(-1) === '') fields.pop();
+        const suffix = fields.length ? `~${fields.join(':')}` : '';
+        const key = `${code}${ts36}.${dur36}${suffix}`;
         if (seen.has(key)) return null;
         seen.add(key);
         return key;
@@ -67,7 +77,8 @@ export const parseReviewHistory = (compact) => {
         const code = entry[0].toLowerCase();
         const rating = ratingNames[code];
         if (!rating) return null;
-        const parts = entry.slice(1).split('.');
+        const [base, metadataText] = entry.slice(1).split('~');
+        const parts = base.split('.');
         if (parts.length !== 2) return null;
         const [tsRaw, durRaw] = parts;
         const ts = parseInt(tsRaw, 36);
@@ -77,10 +88,20 @@ export const parseReviewHistory = (compact) => {
         const key = `${code}${tsRaw}.${durRaw}`;
         if (seen.has(key)) return null;
         seen.add(key);
+        let metadata = {};
+        if (metadataText) {
+            const [phase, originalRating, correctedAt, correctionId] = metadataText.split(':');
+            if (historyPhaseNames[phase]) metadata.phase = historyPhaseNames[phase];
+            if (ratingNames[originalRating]) metadata.originalRating = ratingNames[originalRating];
+            const correctedMs = parseInt(correctedAt, 36);
+            if (Number.isFinite(correctedMs) && correctedMs > 0 && correctedMs < 8640000000000000) metadata.correctedAt = new Date(correctedMs).toISOString();
+            if (correctionId) { try { metadata.correctionId = decodeURIComponent(correctionId); } catch (_) { } }
+        }
         return {
             rating,
             at: new Date(ts * 1000).toISOString(),
-            ms: dur
+            ms: dur,
+            ...metadata
         };
     }).filter(Boolean);
 };
@@ -585,7 +606,8 @@ export const NotionMapper = {
             relearningSteps: normalizedSrsConfig.relearningSteps,
             graduatingInterval: normalizedSrsConfig.graduatingInterval,
             easyInterval: normalizedSrsConfig.easyInterval,
-            easyDays: normalizedSrsConfig.easyDays
+            easyDays: normalizedSrsConfig.easyDays,
+            reviewTools: normalizedSrsConfig.reviewTools || { breaks: [] }
         };
         if (algorithm === 'FSRS') {
             srsPayload.fsrs = {

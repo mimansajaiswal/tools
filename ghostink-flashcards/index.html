@@ -455,6 +455,7 @@
                 <div id="studyTab" class="tab-content">
                     <!-- Centered Study Content -->
                     <div class="max-w-2xl mx-auto space-y-4 md:space-y-6">
+                        <div class="rt-toolbar"><p class="rt-help">Your review schedule</p><button id="openReviewTools" class="rt-button">Review tools</button></div>
                         <!-- Session Active Bar (shown when session is active) -->
                         <div id="sessionActiveBar"
                             class="hidden card rounded-lg p-4 md:p-5 shadow-soft text-[color:var(--text-main)]">
@@ -477,6 +478,11 @@
                                         class="hidden md:inline hotkey-chip text-[10px] ml-1 px-1.5 py-0.5 rounded font-medium"></kbd>
                                 </button>
                             </div>
+                        </div>
+
+                        <div id="focusBar" class="hidden rt-focus" role="group" aria-label="Speed Focus timer">
+                            <span id="focusStatus" role="status">Focus</span><span id="focusElapsed" aria-label="Elapsed active time">0s</span>
+                            <button id="focusPause" class="rt-button" aria-pressed="false">Pause</button>
                         </div>
 
                         <!-- Study Filters Card -->
@@ -874,11 +880,11 @@
                                         progress
                                         and review patterns</p>
                                 </div>
-                                <button id="analyticsResetBtn"
+                                <div class="rt-toolbar"><button id="openReviewToolsAnalytics" class="rt-button">Review tools</button><button id="analyticsResetBtn"
                                     class="analytics-reset-btn rounded-lg border border-[color:var(--card-border)] bg-[color:var(--surface)] px-2.5 py-1.5 text-[11px] sm:text-xs text-[color:var(--text-main)] inline-flex items-center gap-1.5 hover:bg-surface-muted">
                                     <i data-lucide="rotate-ccw" class="w-3 h-3 text-[color:var(--text-sub)]"></i>
                                     Reset
-                                </button>
+                                </button></div>
                             </div>
                             <div class="flex flex-wrap items-center gap-2 justify-start sm:justify-end">
                                 <div id="analyticsRangeWrap" class="relative">

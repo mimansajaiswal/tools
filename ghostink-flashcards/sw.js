@@ -1,4 +1,4 @@
-const CACHE_VERSION = 20;
+const CACHE_VERSION = 21;
 const CACHE_NAME = `ghostink-cache-v${CACHE_VERSION}`;
 const CACHE_PREFIX = 'ghostink-cache-';
 
@@ -27,6 +27,9 @@ const LOCAL_ASSETS = [
   './js/storage.js',
   './js/api.js',
   './js/srs.js',
+  './js/cloze-manager.js',
+  './js/review-tools.js',
+  './js/review-tools-ui.js',
   './js/fsrs-optimizer.js',
   './js/fsrs-optimizer-worker.js',
   './js/notion-mapper.js',

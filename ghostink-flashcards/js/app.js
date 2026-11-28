@@ -56,6 +56,8 @@ import {
 } from './srs.js';
 
 import { runFsrsOptimization } from './fsrs-optimizer.js';
+import { ReviewToolsUI } from './review-tools-ui.js';
+import { reviewEntryMeta } from './review-tools.js';
 
 import {
     NotionMapper,
@@ -1046,6 +1048,7 @@ const lightbox = initLightbox();
 
 // Main App object
 export const App = {
+    ...ReviewToolsUI,
     state: {
         decks: [],
         cards: new Map(),
@@ -1168,6 +1171,7 @@ export const App = {
         this.captureOAuth();
         upgradeNativeSelects();
         this.bind();
+        await this.initReviewTools();
         this.seedIfEmpty();
         this.renderAll();
         await this.autoVerifyWorker();
@@ -1567,6 +1571,7 @@ export const App = {
         });
     },
     startSession() {
+        if (this.state.reviewToolBusy) { toast('Wait for the review operation to finish.'); return; }
         if (this.state.optimizing?.active) {
             toast('Optimization in progress — please wait');
             return;
@@ -1667,8 +1672,8 @@ export const App = {
             const queueItem = session.cardQueue[session.currentIndex];
             const card = this.cardById(queueItem.cardId);
             if (card) {
-                if (card.suspended || card.leech) {
-                    console.warn(`Skipping suspended/leech card in session: ${queueItem.cardId}`);
+                if (card.suspended || card.leech || this.isSessionSiblingHidden(card)) {
+                    console.debug(`Skipping unavailable or related card in session: ${queueItem.cardId}`);
                     session.skipped.push(queueItem.cardId);
                     session.currentIndex++;
                     this.saveSessionDebounced();
@@ -1688,6 +1693,8 @@ export const App = {
         return null;
     },
     advanceSession(wasSkipped = false) {
+        this.focusClock?.stop();
+        el('#focusBar')?.classList.add('hidden');
         const session = this.state.session;
         if (!session) return;
 
@@ -1746,6 +1753,8 @@ export const App = {
         }, 150);
     },
     renderSessionComplete() {
+        this.focusClock?.stop();
+        el('#focusBar')?.classList.add('hidden');
         const session = this.state.session;
         if (!session) return;
 
@@ -2334,6 +2343,7 @@ export const App = {
         if (cardUpdates.length > 0) {
             await Storage.putMany('cards', cardUpdates);
         }
+        await this.remapReviewToolIds(deckIdMap, cardIdMap);
         if (this.state.session) {
             this.saveSession();
         }
@@ -2717,6 +2727,10 @@ export const App = {
                 this.openModal('shortcutsModal');
                 return;
             }
+            if (el('#reviewToolsModal') && !el('#reviewToolsModal').classList.contains('hidden')) {
+                if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); this.closeModal('reviewToolsModal'); }
+                return;
+            }
             // Undo shortcut (Ctrl+Z or Cmd+Z) - works globally during study
             if ((e.ctrlKey || e.metaKey) && e.key === 'z' && this.state.lastRating) {
                 e.preventDefault();
@@ -3061,6 +3075,7 @@ export const App = {
         const btnEl = el(`[data-tab="${tab}"]`);
         if (btnEl) btnEl.classList.add('active');
         this.state.activeTab = tab;
+        this.tickFocus();
         if (!skipPersist) this.persistUiStateDebounced();
         if (tab === 'analytics') this.renderAnalytics();
         if (tab === 'study') this.updateFiltersBanner();
@@ -3616,6 +3631,8 @@ export const App = {
         this.renderCards();
     },
     renderStudy() {
+        this.focusClock?.stop();
+        el('#focusBar')?.classList.add('hidden');
         this.state.aiAttempt = (this.state.aiAttempt || 0) + 1;
         // Ensure we never keep the mic open across cards/screens.
         if (this.isMicActive() || this.state.activeAudioStream) {
@@ -3682,6 +3699,8 @@ export const App = {
         }
 
         const card = this.pickCard();
+        if (session && !card) { this.renderSessionComplete(); return; }
+        if (session && progressText) progressText.textContent = `Study Session (${session.currentIndex + 1}/${session.cardQueue.length})`;
         const deck = card ? this.deckById(card.deckId) : null;
         const isCloze = card && (card.type || '').toLowerCase() === 'cloze';
 
@@ -3829,6 +3848,7 @@ export const App = {
         el('#ghostinkFeedback').classList.add('hidden');
         this.updateGhostInkControlsState();
         createIconsInScope(el('#studyTab') || studyCardSection || document.body);
+        this.startFocusForCard();
     },
     renderNotes() {
         const notes = this.state.selectedCard?.notes ?? '';
@@ -4299,7 +4319,7 @@ export const App = {
         for (let i = 0; i < a.length; i++) {
             const x = a[i] || {};
             const y = b[i] || {};
-            if (x.rating !== y.rating || x.at !== y.at || x.ms !== y.ms) return false;
+            if (x.rating !== y.rating || x.at !== y.at || x.ms !== y.ms || JSON.stringify(reviewEntryMeta(x)) !== JSON.stringify(reviewEntryMeta(y))) return false;
         }
         return true;
     },
@@ -4316,7 +4336,7 @@ export const App = {
             const rawRating = normalizeRating(entry?.rating) || entry?.rating;
             const rating = ratingsMap[rawRating] ? rawRating : 'good';
             const ms = Number.isFinite(entry?.ms) ? Math.max(0, Math.round(entry.ms)) : 0;
-            normalized.push({ rating, at: at.toISOString(), ms, _ts: Math.round(ts) });
+            normalized.push({ rating, at: at.toISOString(), ms, _ts: Math.round(ts), ...reviewEntryMeta(entry) });
         }
         normalized.sort((a, b) => (a._ts || 0) - (b._ts || 0));
         const deduped = [];
@@ -8578,6 +8598,8 @@ export const App = {
         });
     },
     reveal() {
+        this.focusClock?.stop();
+        el('#focusBar')?.classList.add('hidden');
         const card = this.state.selectedCard;
         const isCloze = card && (card.type || '').toLowerCase() === 'cloze';
         if (this.state.answerRevealed) return;
@@ -8616,7 +8638,7 @@ export const App = {
         this.updateGhostInkControlsState();
     },
     async rate(rating) {
-        if (this.state.ratingPending || this.state._advancingSession) return;
+        if (this.state.ratingPending || this.state._advancingSession || this.state.reviewToolBusy) return;
         const card = this.state.selectedCard;
         if (!card) return;
         if (!this.state.answerRevealed) {
@@ -8644,7 +8666,9 @@ export const App = {
             suspended: card.suspended ? 1 : 0,
             rating: ratingLabel,
             sessionIndex: this.state.session ? this.state.session.currentIndex : null,
-            ratingCounts: this.state.session?.ratingCounts ? { ...this.state.session.ratingCounts } : null
+            ratingCounts: this.state.session?.ratingCounts ? { ...this.state.session.ratingCounts } : null,
+            siblingGroups: [...(this.state.session?.siblingGroups || [])], siblingDay: this.state.session?.siblingDay || null,
+            skipped: [...(this.state.session?.skipped || [])]
         };
         // Preview mode: never modify scheduling (independent of due/all selection).
         const previewMode = !!this.state.session?.noScheduleChanges;
@@ -8663,6 +8687,7 @@ export const App = {
                     this.queueOp({ type: 'card-upsert', payload: card }, 'rating');
                 }
                 this.state.lastRating = null;
+                this.noteSessionSibling(card);
                 this.setRatingEnabled(false);
                 this.advanceSession(false);
                 toast('Preview mode: scheduling unchanged');
@@ -8748,6 +8773,9 @@ export const App = {
             }
 
             card.srsState = this.buildSrsState(card, learning);
+            const adjustedDue = this.adjustReviewToolsDue(card, deck);
+            if (alg === 'FSRS') card.fsrs.dueDate = adjustedDue;
+            else card.sm2.dueDate = adjustedDue;
 
             const now = new Date();
 
@@ -8759,7 +8787,8 @@ export const App = {
 
             durationMs = Math.min(durationMs, 10 * 60 * 1000);
 
-            card.reviewHistory.push({ rating: ratingKey, at: now.toISOString(), ms: durationMs });
+            card.reviewHistory.push({ rating: ratingKey, at: now.toISOString(), ms: durationMs,
+                phase: parseSrsState(previousState.srsState).learning.state });
             await Storage.put('cards', card);
 
             delete card._pendingSave;
@@ -8777,6 +8806,7 @@ export const App = {
             }
 
             this.showUndoToast(previousState);
+            this.noteSessionSibling(card);
             if (this.state.session) {
                 this.advanceSession(false);
             } else {
@@ -8866,6 +8896,9 @@ export const App = {
             if (prev.ratingCounts) {
                 this.state.session.ratingCounts = prev.ratingCounts;
             }
+            this.state.session.siblingGroups = prev.siblingGroups || [];
+            this.state.session.siblingDay = prev.siblingDay;
+            this.state.session.skipped = prev.skipped || [];
             this.saveSession();
         }
         this.state.lastRating = null;
@@ -10410,6 +10443,7 @@ export const App = {
         };
     },
     openModal(id) {
+        this.focusClock?.pause();
         // Delegate to the UI module's openModal function
         // This keeps the App interface consistent while using shared implementation
         uiOpenModal(id);
@@ -10417,6 +10451,7 @@ export const App = {
     closeModal(id) {
         // Delegate to the UI module's closeModal function
         uiCloseModal(id);
+        this.tickFocus();
     },
     openConfirmModal({ title, body, confirmLabel } = {}) {
         const titleEl = el('#confirmModalTitle');

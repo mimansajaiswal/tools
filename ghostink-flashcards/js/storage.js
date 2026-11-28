@@ -3,6 +3,8 @@
  * IndexedDB and localStorage management for decks, cards, settings, and sessions.
  */
 
+import { REVIEW_UNDO_KEY, reviewContext, schedulingSignature, deckSnapshot, dateKey } from './review-tools.js';
+
 const resolveStorageScope = () => {
     try {
         const rawPath = location?.pathname || '';
@@ -414,6 +416,69 @@ export const Storage = {
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(new Error(`Transaction failed for ${store}: ${tx.error?.message || 'Unknown error'}`));
             tx.onabort = () => reject(new Error(`Transaction aborted for ${store}`));
+        });
+    },
+
+    // Cards, deck policies, outgoing changes, and undo commit in one transaction.
+    async commitReviewPlan(plan, { undo = false } = {}) {
+        await this.ensureReady();
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction(['cards', 'decks', 'syncQueue', 'meta'], 'readwrite');
+            let failure = null, result;
+            const requests = ['cards', 'decks', 'syncQueue'].map(name => tx.objectStore(name).getAll());
+            const undoRequest = tx.objectStore('meta').get(REVIEW_UNDO_KEY);
+            let pending = 4;
+            const fail = error => { failure = error; tx.abort(); };
+            const ready = () => {
+                if (--pending) return;
+                try {
+                    const [cards, decks, queue] = requests.map(request => request.result);
+                    if (undo) {
+                        if (undoRequest.result?.value?.id !== plan.id) throw new Error('The undo record changed. Reopen Review tools.');
+                    } else if (plan.day !== dateKey(new Date()) || reviewContext(cards, decks, plan.deckIds) !== plan.context) {
+                        throw new Error('The schedule changed since this preview. Generate a new preview.');
+                    }
+                    const writtenCards = [], writtenDecks = [];
+                    const enqueue = (type, payload) => {
+                        const prior = queue.filter(op => op.payload?.id === payload.id && op.type.startsWith(type.split('-')[0] + '-'));
+                        if (prior.some(op => op.type.endsWith('-delete'))) throw new Error('An affected item has a pending deletion. Sync and preview again.');
+                        const uncertain = prior.some(op => op.uncertainCreate);
+                        for (const op of prior.filter(op => op.type === type)) tx.objectStore('syncQueue').delete(op.id);
+                        tx.objectStore('syncQueue').add({ type, payload, queuedAt: Date.now(), reason: undo ? 'review-tool-undo' : `review-tool-${plan.kind}`,
+                            status: uncertain ? 'failed' : 'pending', ...(uncertain ? { uncertainCreate: true,
+                                lastError: 'Create outcome unknown. Check Notion before sending more changes.' } : {}) });
+                    };
+                    for (const row of plan.changes) {
+                        const current = cards.find(card => card.id === row.id);
+                        if (!current || (undo && schedulingSignature(current) !== schedulingSignature(row.after))) {
+                            throw new Error('A card changed after this operation. Undo cannot overwrite newer reviews.');
+                        }
+                        const source = undo ? row.before : row.after;
+                        const updated = { ...current };
+                        for (const field of row.fields) updated[field] = structuredClone(source[field]);
+                        updated.updatedInApp = true;
+                        const validation = this._validateCard(updated);
+                        if (!validation.valid) throw new Error(validation.error);
+                        tx.objectStore('cards').put(updated); writtenCards.push(updated); enqueue('card-upsert', updated);
+                    }
+                    for (const row of plan.deckChanges) {
+                        const current = decks.find(deck => deck.id === row.id);
+                        if (!current || (undo && JSON.stringify(deckSnapshot(current)) !== JSON.stringify(row.after))) {
+                            throw new Error('Deck settings changed after this operation. Undo cannot overwrite them.');
+                        }
+                        const updated = { ...current, srsConfig: structuredClone((undo ? row.before : row.after).srsConfig) };
+                        tx.objectStore('decks').put(updated); writtenDecks.push(updated); enqueue('deck-upsert', updated);
+                    }
+                    const undoRecord = undo ? null : { ...plan, context: undefined, before: undefined, after: undefined };
+                    tx.objectStore('meta').put({ key: REVIEW_UNDO_KEY, value: undoRecord });
+                    tx.objectStore('meta').put({ key: 'queueLastChangedAt', value: new Date().toISOString() });
+                    result = { cards: writtenCards, decks: writtenDecks, undo: undoRecord };
+                } catch (error) { fail(error); }
+            };
+            for (const request of [...requests, undoRequest]) request.onsuccess = ready;
+            tx.oncomplete = () => resolve(result);
+            tx.onerror = () => reject(failure || tx.error || new Error('The review operation could not be saved.'));
+            tx.onabort = () => reject(failure || tx.error || new Error('The review operation was cancelled.'));
         });
     },
 

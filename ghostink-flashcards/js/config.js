@@ -101,6 +101,12 @@ export const parseSrsConfig = (raw, algorithm = 'SM-2') => {
     if (obj.graduatingInterval) out.graduatingInterval = obj.graduatingInterval.toString().trim() || out.graduatingInterval;
     if (obj.easyInterval) out.easyInterval = obj.easyInterval.toString().trim() || out.easyInterval;
     out.easyDays = normalizeDays(obj.easyDays);
+    out.reviewTools = {
+        breaks: (Array.isArray(obj.reviewTools?.breaks) ? obj.reviewTools.breaks : []).filter(period =>
+            /^\d{4}-\d{2}-\d{2}$/.test(period?.start || '') && /^\d{4}-\d{2}-\d{2}$/.test(period?.end || '')
+            && period.end >= period.start && Number.isInteger(period.spreadDays) && period.spreadDays >= 1 && period.spreadDays <= 365
+        ).map(period => ({ start: period.start, end: period.end, spreadDays: period.spreadDays }))
+    };
 
     const fsrs = obj.fsrs || {};
     out.fsrs.retention = clampRetention(fsrs.retention ?? out.fsrs.retention);
