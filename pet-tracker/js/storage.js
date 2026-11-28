@@ -467,9 +467,154 @@ const SyncQueue = {
         const current = await DB.get(STORES.SYNC_QUEUE, op.id);
         if (!current || current.status !== 'pending' || current.uncertainCreate
             || (current.revision || 0) !== (op.revision || 0)) return null;
+        if (current.type === 'create' && current.createAttempt) {
+            const record = await DB.get(current.store, current.recordId);
+            if (!record?.notionId) {
+                current.inFlight = false;
+                current.status = 'failed';
+                current.uncertainCreate = true;
+                current.error = 'Create was interrupted. Review its Notion outcome before retrying.';
+                await DB.put(STORES.SYNC_QUEUE, current);
+                throw new Error(current.error);
+            }
+        }
         current.inFlight = true;
         await DB.put(STORES.SYNC_QUEUE, current);
         return current;
+    }),
+
+    markCreateAttempt: async (op) => SyncQueue._withAddLock(async () => {
+        const current = await DB.modify(STORES.SYNC_QUEUE, op.id, item => {
+            if (item.type !== 'create' || item.status !== 'pending' || item.uncertainCreate
+                || (item.revision || 0) !== (op.revision || 0)) throw new Error('Create changed before it could be sent');
+            item.createAttempt = { revision: op.revision || 0, startedAt: new Date().toISOString() };
+            return item;
+        });
+        if (!current) throw new Error('Create was cancelled before it could be sent');
+    }),
+
+    resolveCreate: async (id, { notionId = null, confirmedAbsent = false } = {}) => SyncQueue._withAddLock(async () => {
+        if (!!notionId === !!confirmedAbsent) throw new Error('Choose an existing page or confirm that no page was created');
+        const item = await DB.get(STORES.SYNC_QUEUE, id);
+        if (!item?.uncertainCreate) throw new Error('This create no longer needs review');
+        const db = await DB.open();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction([item.store, STORES.SYNC_QUEUE], 'readwrite');
+            const records = tx.objectStore(item.store);
+            const queue = tx.objectStore(STORES.SYNC_QUEUE);
+            const recordRequest = records.get(item.recordId);
+            const queueRequest = queue.getAll();
+            let failure;
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(failure || tx.error);
+            tx.onabort = () => reject(failure || tx.error || new Error('Create resolution aborted'));
+            queueRequest.onsuccess = () => {
+                try {
+                    const current = queueRequest.result.find(op => op.id === id);
+                    if (!current?.uncertainCreate) throw new Error('This create no longer needs review');
+                    const record = recordRequest.result;
+                    const deletes = queueRequest.result.filter(op => op.store === item.store && op.recordId === item.recordId && op.type === 'delete');
+                    if (confirmedAbsent && (record?.notionId || current.createdNotionId || deletes.some(op => op.data?.notionId))) {
+                        throw new Error('A Notion page ID is already known. Use the existing-page action.');
+                    }
+                    const pending = op => {
+                        op.status = 'pending';
+                        op.inFlight = false;
+                        op.uncertainCreate = false;
+                        op.retryCount = 0;
+                        op.error = null;
+                        op.revision = (op.revision || 0) + 1;
+                        delete op.createAttempt;
+                        delete op.createdNotionId;
+                        queue.put(op);
+                    };
+                    if (!record || deletes.length) {
+                        records.delete(item.recordId);
+                        if (notionId) {
+                            const targets = deletes.length ? deletes : [current];
+                            for (const op of targets) {
+                                op.type = 'delete';
+                                op.data = { ...op.data, notionId };
+                                pending(op);
+                            }
+                            if (deletes.length) queue.delete(id);
+                        } else {
+                            queue.delete(id);
+                            for (const op of deletes) queue.delete(op.id);
+                        }
+                        return;
+                    }
+                    if (notionId) record.notionId = notionId;
+                    record.synced = false;
+                    records.put(record);
+                    current.type = notionId ? 'update' : 'create';
+                    current.data = { ...record };
+                    pending(current);
+                } catch (error) {
+                    failure = error;
+                    tx.abort();
+                }
+            };
+        });
+    }),
+
+    acknowledgeCreate: async (op, notionId, sentRecord, sentData) => SyncQueue._withAddLock(async () => {
+        const db = await DB.open();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction([op.store, STORES.SYNC_QUEUE], 'readwrite');
+            const records = tx.objectStore(op.store);
+            const queue = tx.objectStore(STORES.SYNC_QUEUE);
+            const recordRequest = records.get(op.recordId);
+            const queueRequest = queue.getAll();
+            let acknowledged = null;
+            let failure;
+            tx.oncomplete = () => resolve(acknowledged);
+            tx.onerror = () => reject(failure || tx.error);
+            tx.onabort = () => reject(failure || tx.error || new Error('Create acknowledgment aborted'));
+            queueRequest.onsuccess = () => {
+                try {
+                    const current = recordRequest.result;
+                    const items = queueRequest.result;
+                    const queued = items.find(item => item.id === op.id);
+                    const deletes = items.filter(item => item.store === op.store && item.recordId === op.recordId
+                        && item.type === 'delete' && (item.status === 'pending' || item.status === 'failed'));
+                    for (const item of deletes) {
+                        item.data = { ...item.data, notionId };
+                        queue.put(item);
+                    }
+                    if (deletes.length || !current) {
+                        if (deletes.length) records.delete(op.recordId);
+                        if (queued) queue.delete(queued.id);
+                        return;
+                    }
+                    const newer = queued && (queued.revision || 0) !== (op.revision || 0);
+                    const unchanged = JSON.stringify(current) === JSON.stringify(sentRecord);
+                    current.notionId = notionId;
+                    current.synced = unchanged && !newer;
+                    if (unchanged && Array.isArray(sentData?.media)) current.media = sentData.media;
+                    if (unchanged && Array.isArray(sentData?.photo)) current.photo = sentData.photo;
+                    records.put(current);
+                    acknowledged = current;
+                    if (queued && (newer || !unchanged)) {
+                        queued.type = 'update';
+                        queued.data = { ...(newer ? queued.data : current), notionId };
+                        queued.revision = newer ? queued.revision : (queued.revision || 0) + 1;
+                        queued.status = 'pending';
+                        queued.inFlight = false;
+                        queued.uncertainCreate = false;
+                        queued.retryCount = 0;
+                        queued.error = null;
+                        delete queued.createAttempt;
+                        queue.put(queued);
+                    } else if (queued) {
+                        queue.delete(queued.id);
+                    }
+                } catch (error) {
+                    failure = error;
+                    tx.abort();
+                }
+            };
+        });
     }),
 
     complete: async (id, revision) => {

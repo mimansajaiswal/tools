@@ -1,75 +1,10 @@
 'use strict';
 // Regression tests for operation ownership, durable saves, and recoverable queues.
 // No network requests, browser writes, or application-file mutations are made.
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const root = path.resolve(__dirname, '..');
-const read = p => fs.readFileSync(path.join(root, p), 'utf8');
-const silent = { log() { }, warn() { }, error() { }, debug() { } };
-function part(file, start, end) {
-  const src = read(file); const a = src.indexOf(start); const b = src.indexOf(end, a + start.length);
-  assert.ok(a >= 0 && b > a, file + ': source boundaries'); return src.slice(a, b);
-}
-function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
-async function settleUntil(fn) { for (let i = 0; i < 100; i++) { if (fn()) return; await new Promise(r => setImmediate(r)); } throw Error('Probe did not reach expected pause'); }
-function element() { return { value: '', textContent: '', innerHTML: '', style: {}, dataset: {}, classList: { add() { }, remove() { }, toggle() { }, contains() { return false; } }, removeAttribute() { }, getBoundingClientRect() { return {}; } }; }
-function memoryDB() {
-  const stores = new Map(); const map = name => { if (!stores.has(name)) stores.set(name, new Map()); return stores.get(name); };
-  const api = {
-    stores, failNextCommit: false,
-    get: async (s, id) => structuredClone(map(s).get(id)),
-    put: async (s, item) => { map(s).set(item.id, structuredClone(item)); return structuredClone(item); },
-    delete: async (s, id) => map(s).delete(id),
-    query: async (s, p) => Array.from(map(s).values()).filter(p).map(x => structuredClone(x)),
-    getAll: async s => Array.from(map(s).values()).map(x => structuredClone(x)),
-    getByNotionId: async (s, id) => structuredClone(Array.from(map(s).values()).find(x => x.notionId === id))
-  };
-  api.open = async () => ({
-    transaction(names, mode) {
-      names = Array.isArray(names) ? names : [names];
-      const staged = new Map(names.map(name => [name, structuredClone(map(name))]));
-      const fail = mode === 'readwrite' && api.failNextCommit; if (fail) api.failNextCommit = false;
-      let active = true, pending = 0, scheduled = false;
-      const tx = {
-        error: null, abort() { if (!active) return; active = false; tx.error = Error('Transaction aborted'); setImmediate(() => tx.onabort?.()); }, objectStore(name) {
-          assert.ok(staged.has(name)); const records = staged.get(name);
-          return {
-            get: id => request(() => records.get(id)), getAll: () => request(() => Array.from(records.values())),
-            put: item => { const cloned = structuredClone(item); return request(() => { records.set(cloned.id, cloned); return cloned.id; }); },
-            delete: id => request(() => records.delete(id)), clear: () => request(() => records.clear())
-          };
-        }
-      };
-      function complete() {
-        if (!active || pending || scheduled) return; scheduled = true; setImmediate(() => {
-          scheduled = false; if (!active || pending) return;
-          if (fail) { tx.abort(); return; }
-          if (mode === 'readwrite') for (const [name, records] of staged) stores.set(name, records);
-          active = false; tx.oncomplete?.();
-        });
-      }
-      function request(fn) {
-        const req = {}; pending++; setImmediate(() => {
-          if (!active) return;
-          try { req.result = structuredClone(fn()); req.onsuccess?.(); } catch (error) { req.error = error; tx.error = error; req.onerror?.(); tx.onerror?.(); tx.abort(); }
-          pending--; complete();
-        }); return req;
-      }
-      complete(); return tx;
-    }
-  });
-  return api;
-}
-function petContext() {
-  const ctx = { console: silent, crypto: require('node:crypto').webcrypto, navigator: { onLine: true }, setTimeout, clearTimeout, localStorage: { getItem() { return null; }, setItem() { } } }; ctx.window = ctx;
-  vm.createContext(ctx); vm.runInContext(read('pet-tracker/js/storage.js'), ctx); vm.runInContext(read('pet-tracker/js/sync.js'), ctx);
-  const db = memoryDB(); Object.assign(ctx.PetTracker.DB, db); const sy = ctx.PetTracker.Sync;
-  ctx.PetTracker.Settings.get = () => ({ dataSources: { events: 'source' } }); sy.toNotionProperties = async (_store, p) => p; sy.cleanupUploadedLocalBlobsForRecord = async () => { }; sy.waitForRateLimit = async () => { }; sy.updatePendingCount = async () => { };
-  return { ctx, db, sy, q: ctx.PetTracker.SyncQueue };
-}
+const { read, part, silent, deferred, settleUntil, element, memoryDB, petContext } = require('./helpers/state-machines.cjs');
 
 test('F01 Pet Tracker: older acknowledgment preserves a newer coalesced edit', async () => {
   const { ctx, db, sy, q } = petContext(); const pending = deferred(); let started = false;
@@ -86,8 +21,8 @@ test('F01 Pet Tracker: older acknowledgment preserves a newer coalesced edit', a
 test('F02 GhostInk: an old push preserves the replacement queue entry and newer card data', async () => {
   const pending = deferred(); let started = false; const disk = new Map(); const card = { id: 'c', notionId: 'remote', deckId: 'd', name: 'old' };
   const old = { id: 1, type: 'card-upsert', payload: structuredClone(card) };
-  const app = { state: { settings: {}, queue: new Map([['card-upsert:c', old]]), cards: new Map([['c', card]]) }, queueKey: op => op.type + ':' + op.payload.id, deckById: () => ({ id: 'd', notionId: 'deck' }), isTempId: () => false, setCard(c) { this.state.cards.set(c.id, structuredClone(c)); }, cardByNotionId: () => null, renderConnection() { } };
-  const ctx = { app, console: silent, sleep: async () => { }, toast() { }, el: () => element(), isClozeParent: () => false, NotionMapper: { cardProps: p => ({ Name: { title: p.name }, Back: { rich_text: [] }, Notes: { rich_text: [] } }) }, API: { updatePage: async () => { started = true; await pending.promise; } }, Storage: { getSyncQueue: async () => Array.from(disk.entries()).filter(([k]) => k.startsWith('syncQueue:')).map(([, v]) => structuredClone(v)), getAll: async () => Array.from(app.state.cards.values()), put: async (s, v) => disk.set(s + ':' + v.id, structuredClone(v)), setMeta: async () => { }, removeFromSyncQueue: async id => disk.delete('syncQueue:' + id) } };
+  const app = { state: { settings: {}, queue: new Map([['card-upsert:c', old]]), cards: new Map([['c', card]]) }, queueEntityId: op => op.payload.id, queueKey: op => op.type + ':' + op.payload.id, deckById: () => ({ id: 'd', notionId: 'deck' }), isTempId: () => false, setCard(c) { this.state.cards.set(c.id, structuredClone(c)); }, cardByNotionId: () => null, renderConnection() { } };
+  const ctx = { app, console: silent, sleep: async () => { }, toast() { }, el: () => element(), isClozeParent: () => false, NotionMapper: { cardProps: p => ({ Name: { title: p.name }, Back: { rich_text: [] }, Notes: { rich_text: [] } }) }, API: { updatePage: async () => { started = true; await pending.promise; } }, Storage: { getSyncQueue: async () => Array.from(disk.entries()).filter(([k]) => k.startsWith('syncQueue:')).map(([, v]) => structuredClone(v)), getAll: async () => Array.from(app.state.cards.values()), acknowledgeCard: async (id, metadata) => { const current = app.state.cards.get(id); return current ? { ...current, ...metadata } : null; }, put: async (s, v) => disk.set(s + ':' + v.id, structuredClone(v)), setMeta: async () => { }, removeFromSyncQueue: async id => disk.delete('syncQueue:' + id) } };
   vm.createContext(ctx); vm.runInContext('Object.assign(app, {' + part('ghostink-flashcards/js/app.js', '    async pushQueue() {', '    async queueOp(') + '});', ctx);
   disk.set('syncQueue:1', old); const push = app.pushQueue(); await settleUntil(() => started);
   const replacement = { id: 2, type: 'card-upsert', payload: { ...card, name: 'new' } }; app.state.queue.set('card-upsert:c', replacement); app.state.cards.set('c', replacement.payload); disk.set('syncQueue:2', replacement);
@@ -222,7 +157,7 @@ test('F20 GhostInk: rating has one commit owner', async () => {
 
 test('F21 GhostInk: exhausted retries retain failed work', async () => {
   const op = { id: 1, retryCount: 5, type: 'deck-upsert', payload: { id: 'd', notionId: 'remote', name: 'unsent' } }; const removed = [];
-  const app = { state: { settings: {}, queue: new Map([['deck-upsert:d', op]]) }, queueKey: x => x.type + ':' + x.payload.id, renderConnection() { } };
+  const app = { state: { settings: {}, queue: new Map([['deck-upsert:d', op]]) }, queueEntityId: x => x.payload.id, queueKey: x => x.type + ':' + x.payload.id, renderConnection() { } };
   const ctx = { app, sleep: async () => { }, isClozeParent: () => false, NotionMapper: { deckProps: x => x }, API: { updatePage: async () => { throw Error('unavailable'); } }, Storage: { getSyncQueue: async () => [op], put: async () => { }, setMeta: async () => { }, removeFromSyncQueue: async id => removed.push(id) }, toast() { }, el: () => element(), console: silent };
   vm.createContext(ctx); vm.runInContext('Object.assign(app,{' + part('ghostink-flashcards/js/app.js', '    async pushQueue() {', '    async queueOp(') + '});', ctx); const result = await app.pushQueue(); assert.equal(app.state.queue.size, 1); assert.deepEqual(removed, []); assert.equal(result.success, false); assert.equal(result.failedCount, 1);
 });
@@ -267,7 +202,7 @@ test('Pet Tracker: delete during create keeps the remote deletion queued', async
 
 test('Pet Tracker: unknown create result blocks replay and retains newer payload', async () => {
   const { ctx, db, sy, q } = petContext(); const pending = deferred(); let started = false, calls = 0;
-  ctx.PetTracker.API = { createPage: async () => { calls++; started = true; await pending.promise; throw Error('Network response lost'); } };
+  ctx.PetTracker.API = { createPage: async () => { calls++; started = true; await pending.promise; throw Object.assign(Error('Network response lost'), { createOutcomeUnknown: true }); } };
   await db.put('events', { id: 'e', title: 'old', synced: false });
   await q.add({ type: 'create', store: 'events', recordId: 'e', data: { id: 'e', title: 'old' } });
   const push = sy.pushLocalChanges(); await settleUntil(() => started);

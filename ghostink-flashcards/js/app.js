@@ -2115,121 +2115,25 @@ export const App = {
         const hasCardMap = cardIdMap && Object.keys(cardIdMap).length > 0;
         if (!hasDeckMap && !hasCardMap) return;
 
-        const deckChanges = [];
-        const cardIdChanges = [];
-        const cardUpdates = [];
-        const cardsBeingRenamed = new Set();
+        const persisted = await Storage.remapIds({ deckIdMap, cardIdMap });
+        const previousDecks = new Map(this.state.decks.map(deck => [deckIdMap[deck.id] || deck.id, deck]));
+        const previousCards = new Map([...this.state.cards.values()].map(card => [cardIdMap[card.id] || card.id, card]));
+        this.state.decks = persisted.decks.map(deck => Object.assign(previousDecks.get(deck.id) || {}, deck));
+        for (const id of [...this.state.cards.keys()]) this.removeCard(id);
+        for (const card of persisted.cards) this.setCard(Object.assign(previousCards.get(card.id) || {}, card));
+        this.state.queue = new Map(persisted.syncQueue.map(op => [this.queueKey(op), op]));
 
-        // Update decks
+        if (this.state.selectedDeck) {
+            this.state.selectedDeck = this.state.decks.find(deck => deck.id === (deckIdMap[this.state.selectedDeck.id] || this.state.selectedDeck.id)) || null;
+        }
         if (hasDeckMap) {
-            for (const deck of this.state.decks) {
-                const newId = deckIdMap[deck.id];
-                if (newId && newId !== deck.id) {
-                    const oldId = deck.id;
-                    deck.id = newId;
-                    deck.notionId = newId;
-                    deckChanges.push({ oldId, value: deck });
-                }
-            }
-
-            if (this.state.selectedDeck && deckIdMap[this.state.selectedDeck.id]) {
-                this.state.selectedDeck.id = deckIdMap[this.state.selectedDeck.id];
-                this.state.selectedDeck.notionId = this.state.selectedDeck.id;
-            }
-
-            if (this.state.filters?.studyDecks?.length) {
-                this.state.filters.studyDecks = this.state.filters.studyDecks.map(id => deckIdMap[id] || id);
-            }
-            if (this.state.filters?.studyDecksExclude?.length) {
-                this.state.filters.studyDecksExclude = this.state.filters.studyDecksExclude.map(id => deckIdMap[id] || id);
-            }
-
-            if (this.state.session?.deckIds?.length) {
-                this.state.session.deckIds = this.state.session.deckIds.map(id => deckIdMap[id] || id);
-            }
+            if (this.state.filters?.studyDecks) this.state.filters.studyDecks = this.state.filters.studyDecks.map(id => deckIdMap[id] || id);
+            if (this.state.filters?.studyDecksExclude) this.state.filters.studyDecksExclude = this.state.filters.studyDecksExclude.map(id => deckIdMap[id] || id);
+            if (this.state.session?.deckIds) this.state.session.deckIds = this.state.session.deckIds.map(id => deckIdMap[id] || id);
             this.state.filters = normalizeFilterState(this.state.filters);
         }
-
-        if (hasDeckMap) {
-            for (const [oldDeckId, newDeckId] of Object.entries(deckIdMap)) {
-                if (oldDeckId === newDeckId) continue;
-                const cardIds = this.state.cardDeckIndex.get(oldDeckId);
-                if (cardIds) {
-                    const toUpdate = Array.from(cardIds).map(id => this.state.cards.get(id)).filter(Boolean);
-                    for (const card of toUpdate) {
-                        card.deckId = newDeckId;
-                        this.updateCardIndices(card);
-                        cardUpdates.push(card);
-                        this.state.cardDeckIndex.get(oldDeckId).delete(card.id);
-                        if (!this.state.cardDeckIndex.has(newDeckId)) {
-                            this.state.cardDeckIndex.set(newDeckId, new Set());
-                        }
-                        this.state.cardDeckIndex.get(newDeckId).add(card.id);
-                    }
-                }
-            }
-        }
-
-        if (hasCardMap) {
-            for (const [oldId, newId] of Object.entries(cardIdMap)) {
-                if (oldId === newId) continue;
-
-                const card = this.state.cards.get(oldId);
-                if (card) {
-                    this.removeCard(oldId);
-                    card.id = newId;
-                    card.notionId = newId;
-                    this.setCard(card);
-                    cardIdChanges.push({ oldId, value: card });
-                    cardsBeingRenamed.add(card);
-                    if (card.dyRootCard === oldId) card.dyRootCard = newId;
-                    if (card.dyPrevCard === oldId) card.dyPrevCard = newId;
-                    if (card.dyNextCard === oldId) card.dyNextCard = newId;
-
-                    if (Array.isArray(card.subCards) && card.subCards.length > 0) {
-                        for (const childId of card.subCards) {
-                            const child = this.state.cards.get(childId);
-                            if (child) {
-                                this.removeCard(child.id);
-                                child.parentCard = newId;
-                                this.setCard(child);
-                                if (!cardsBeingRenamed.has(child)) cardUpdates.push(child);
-                            }
-                        }
-                    }
-
-                    if (card.parentCard) {
-                        const parent = this.state.cards.get(card.parentCard);
-                        if (parent && parent.subCards) {
-                            const idx = parent.subCards.indexOf(oldId);
-                            if (idx !== -1) {
-                                parent.subCards[idx] = newId;
-                                if (!cardsBeingRenamed.has(parent)) cardUpdates.push(parent);
-                            }
-                        }
-                    }
-
-                    if (card.dyPrevCard) {
-                        const prev = this.state.cards.get(card.dyPrevCard);
-                        if (prev && prev.dyNextCard === oldId) {
-                            prev.dyNextCard = newId;
-                            if (!cardsBeingRenamed.has(prev)) cardUpdates.push(prev);
-                        }
-                    }
-                    if (card.dyNextCard) {
-                        const next = this.state.cards.get(card.dyNextCard);
-                        if (next && next.dyPrevCard === oldId) {
-                            next.dyPrevCard = newId;
-                            if (!cardsBeingRenamed.has(next)) cardUpdates.push(next);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (this.state.selectedCard && hasCardMap && cardIdMap[this.state.selectedCard.id]) {
-            this.state.selectedCard.id = cardIdMap[this.state.selectedCard.id];
-            this.state.selectedCard.notionId = this.state.selectedCard.id;
+        if (this.state.selectedCard) {
+            this.state.selectedCard = this.state.cards.get(cardIdMap[this.state.selectedCard.id] || this.state.selectedCard.id) || null;
         }
 
         // Update session references
@@ -2253,87 +2157,6 @@ export const App = {
             this.state.lastRating.cardId = cardIdMap[this.state.lastRating.cardId];
         }
 
-        // Update queue payloads
-        if (this.state.queue instanceof Map) {
-            const rekeys = [];
-            const dirtyOps = [];
-
-            for (const [key, op] of this.state.queue) {
-                let keyChanged = false;
-                let payloadChanged = false;
-
-                if (op?.payload) {
-                    const pid = op.payload.id;
-                    if (pid && deckIdMap[pid]) {
-                        op.payload.id = deckIdMap[pid];
-                        op.payload.notionId = op.payload.id;
-                        keyChanged = true;
-                        payloadChanged = true;
-                    }
-                    if (pid && cardIdMap[pid]) {
-                        op.payload.id = cardIdMap[pid];
-                        op.payload.notionId = op.payload.id;
-                        keyChanged = true;
-                        payloadChanged = true;
-                    }
-                    if (op.payload.deckId && deckIdMap[op.payload.deckId]) {
-                        op.payload.deckId = deckIdMap[op.payload.deckId];
-                        payloadChanged = true;
-                    }
-                    if (hasCardMap) {
-                        if (op.payload.parentCard && cardIdMap[op.payload.parentCard]) {
-                            op.payload.parentCard = cardIdMap[op.payload.parentCard];
-                            payloadChanged = true;
-                        }
-                        if (op.payload.dyRootCard && cardIdMap[op.payload.dyRootCard]) {
-                            op.payload.dyRootCard = cardIdMap[op.payload.dyRootCard];
-                            payloadChanged = true;
-                        }
-                        if (op.payload.dyPrevCard && cardIdMap[op.payload.dyPrevCard]) {
-                            op.payload.dyPrevCard = cardIdMap[op.payload.dyPrevCard];
-                            payloadChanged = true;
-                        }
-                        if (op.payload.dyNextCard && cardIdMap[op.payload.dyNextCard]) {
-                            op.payload.dyNextCard = cardIdMap[op.payload.dyNextCard];
-                            payloadChanged = true;
-                        }
-                    }
-                }
-                if (op?.type === 'block-append' && op.payload?.pageId && hasCardMap && cardIdMap[op.payload.pageId]) {
-                    op.payload.pageId = cardIdMap[op.payload.pageId];
-                    keyChanged = true;
-                    payloadChanged = true;
-                }
-
-                if (payloadChanged && op.id) dirtyOps.push(op);
-                if (keyChanged) {
-                    const newKey = this.queueKey(op);
-                    if (newKey && newKey !== key) {
-                        rekeys.push({ oldKey: key, newKey, op });
-                    }
-                }
-            }
-
-            for (const { oldKey, newKey, op } of rekeys) {
-                this.state.queue.delete(oldKey);
-                this.state.queue.set(newKey, op);
-            }
-
-            if (dirtyOps.length > 0) {
-                await Promise.all(dirtyOps.map(op => Storage.put('syncQueue', op).catch(() => { })));
-            }
-        }
-
-        // Persist updates
-        if (deckChanges.length > 0) {
-            await Storage.replaceIds('decks', deckChanges);
-        }
-        if (cardIdChanges.length > 0) {
-            await Storage.replaceIds('cards', cardIdChanges);
-        }
-        if (cardUpdates.length > 0) {
-            await Storage.putMany('cards', cardUpdates);
-        }
         if (this.state.session) {
             this.saveSession();
         }
@@ -3240,7 +3063,115 @@ export const App = {
         if (tokenInput) tokenInput.disabled = !API.transportReady(this.state.settings);
         this.updateSettingsButtons();
     },
+    renderSyncRecovery() {
+        const container = el('#syncCreateRecovery');
+        if (!container) return;
+        const blocked = [...this.state.queue.values()].filter(op => op.uncertainCreate);
+        const signature = JSON.stringify(blocked);
+        if (container.dataset.signature === signature) return;
+        container.dataset.signature = signature;
+        container.hidden = !blocked.length;
+        container.replaceChildren();
+        if (!blocked.length) return;
+        const heading = document.createElement('h3');
+        heading.textContent = 'Resolve blocked creations';
+        container.append(heading);
+        for (const op of blocked) {
+            const section = document.createElement('div');
+            section.className = 'rounded-lg border border-card p-3 space-y-2 text-xs';
+            const text = document.createElement('p');
+            text.textContent = `${op.payload.name || 'Deleted record'}: Check Notion before sending another create.`;
+            const label = document.createElement('label');
+            label.textContent = 'Existing Notion page link or ID';
+            const input = document.createElement('input');
+            input.className = 'w-full rounded border border-card bg-surface p-2 text-main';
+            input.value = op.createdNotionId || '';
+            label.append(input);
+            const found = document.createElement('button');
+            found.textContent = 'Use existing page';
+            const absent = document.createElement('button');
+            absent.textContent = 'I checked; no page was created';
+            for (const button of [found, absent]) button.className = 'rounded border border-card px-3 py-2 mr-2';
+            const resolve = async confirmedAbsent => {
+                try {
+                    if (confirmedAbsent && !await this.openConfirmModal({
+                        title: 'Confirm no page was created',
+                        body: 'Only continue if you checked Notion and no page was created. The next sync can create a new page. A record deleted locally will stay deleted.',
+                        confirmLabel: 'Confirm'
+                    })) return;
+                    found.disabled = absent.disabled = true;
+                    await this.resolveQueuedCreate(op.id, { pageInput: input.value, confirmedAbsent });
+                    toast('Create outcome resolved. Remaining changes are queued.');
+                } catch (error) {
+                    toast(error.message);
+                } finally {
+                    found.disabled = absent.disabled = false;
+                }
+            };
+            found.onclick = () => resolve(false);
+            absent.onclick = () => resolve(true);
+            section.append(text, label, found, absent);
+            container.append(section);
+        }
+    },
+    async resolveQueuedCreate(id, { pageInput = null, confirmedAbsent = false } = {}) {
+        const execute = async () => {
+            const original = (await Storage.getSyncQueue()).find(op => op.id === id);
+            if (!original?.uncertainCreate) throw new Error('This create no longer needs review');
+            const store = original.type.startsWith('deck-') ? 'decks' : 'cards';
+            const sourceKey = store === 'decks' ? 'deckSource' : 'cardSource';
+            const source = this.state.settings[sourceKey];
+            let page;
+            if (!confirmedAbsent) {
+                page = await API.getPage(API.pageIdFromInput(pageInput));
+                const normalize = value => String(value || '').replace(/-/g, '').toLowerCase();
+                if (page.object !== 'page' || page.archived || page.in_trash || !source
+                    || normalize(page.parent?.data_source_id) !== normalize(source)) {
+                    throw new Error('Choose an active page from the configured Notion data source');
+                }
+                if (source !== this.state.settings[sourceKey]) throw new Error('Notion settings changed. Review the page again.');
+            }
+            const commit = async () => {
+                this.state.queue = new Map((await Storage.getSyncQueue()).map(op => [this.queueKey(op), op]));
+                let current = [...this.state.queue.values()].find(op => op.id === id);
+                if (!current?.uncertainCreate) throw new Error('This create no longer needs review');
+                const entityId = current.payload.id;
+                let record = (await Storage.getAll(store)).find(item => item.id === entityId);
+                const deleted = current.type.endsWith('-delete') || !record;
+                if (confirmedAbsent && (current.createdNotionId || current.payload.notionId || record?.notionId)) {
+                    throw new Error('A Notion page ID is already known. Use the existing-page action.');
+                }
+                if (confirmedAbsent && deleted) {
+                    await Storage.removeFromSyncQueue(current.id);
+                } else {
+                    if (page) {
+                        await this.applyIdMappings(store === 'decks'
+                            ? { deckIdMap: { [entityId]: page.id } }
+                            : { cardIdMap: { [entityId]: page.id } });
+                        current = [...this.state.queue.values()].find(op => op.id === id);
+                        record = (await Storage.getAll(store)).find(item => item.id === page.id);
+                    }
+                    current.payload = deleted
+                        ? { ...current.payload, id: page.id, notionId: page.id }
+                        : { ...record, ...(page ? { id: page.id, notionId: page.id } : {}) };
+                    current.type = `${store === 'decks' ? 'deck' : 'card'}-${deleted ? 'delete' : 'upsert'}`;
+                    current.status = 'pending';
+                    current.retryCount = 0;
+                    current.uncertainCreate = false;
+                    delete current.createAttempt;
+                    delete current.createdNotionId;
+                    delete current.lastError;
+                    await Storage.put('syncQueue', current);
+                }
+                this.state.queue = new Map((await Storage.getSyncQueue()).map(op => [this.queueKey(op), op]));
+                this.renderConnection();
+            };
+            return navigator.locks ? navigator.locks.request('ghostink-queue-write', commit) : commit();
+        };
+        return navigator.locks ? navigator.locks.request('ghostink-sync', execute) : execute();
+    },
     renderConnection() {
+        this.renderSyncRecovery();
         const badge = el('#connectionBadge');
         const badgeText = el('#connectionBadgeText');
         const badgeIcon = el('#connectionBadgeIcon');
@@ -6909,7 +6840,11 @@ export const App = {
             if (loadingMsg && !el('#loadingOverlay').classList.contains('hidden')) {
                 loadingMsg.textContent = 'Fetching decks...';
             }
-            await this.pullFromNotion({ forceFull: true });
+            const pullResult = await this.pullFromNotion({ forceFull: true });
+            if (!pullResult.performed) {
+                toast('New local changes are waiting to sync. Notion refresh was postponed.');
+                return;
+            }
             el('#syncProgress').style.width = '100%';
 
             if (loadingMsg && !el('#loadingOverlay').classList.contains('hidden')) {
@@ -6946,9 +6881,9 @@ export const App = {
             ? navigator.locks.request('ghostink-sync', execute) : execute();
     },
     async pullFromNotionLocked(opts = {}) {
-        if ((await Storage.getSyncQueue()).some(op => op.type !== 'dy-generation')) return;
+        if ((await Storage.getSyncQueue()).some(op => op.type !== 'dy-generation')) return { performed: false };
         const { deckSource, cardSource } = this.state.settings;
-        if (!deckSource || !cardSource) return;
+        if (!deckSource || !cardSource) return { performed: false };
         const forceFull = !!opts.forceFull;
         const since = forceFull ? null : this.state.lastPull;
         const isFullSync = !since;
@@ -7244,6 +7179,7 @@ export const App = {
 
         if (analyticsTouched) this.state.analyticsDirty = true;
         this.renderAll();
+        return { performed: true };
     },
 
     /**
@@ -7593,6 +7529,13 @@ export const App = {
         const refreshQueue = async () => {
             this.state.queue = new Map((await Storage.getSyncQueue()).map(op => [this.queueKey(op), op]));
         };
+        const beforeCreate = op => withQueueLock(async () => {
+            const current = (await Storage.getSyncQueue()).find(item => item.id === op.id);
+            if (!current || current.status === 'failed') throw new Error('Create was cancelled before it could be sent');
+            current.createAttempt = { startedAt: new Date().toISOString() };
+            await Storage.put('syncQueue', current);
+            op.createAttempt = current.createAttempt;
+        });
         const diskQueue = await Storage.getSyncQueue();
         this.state.queue = new Map(diskQueue.map(op => [this.queueKey(op), op]));
         const { deckSource, cardSource } = this.state.settings;
@@ -7648,28 +7591,34 @@ export const App = {
         const succeeded = [];
 
         for (let i = 0; i < queue.length; i++) {
-            const op = queue[i];
+            const queued = queue[i];
             if (i > 0) await sleep(350);
-            if (!(await Storage.getSyncQueue()).some(item => item.id === op.id)) continue;
+            const current = (await Storage.getSyncQueue()).find(item => item.id === queued.id);
+            if (!current || current.status === 'failed') continue;
+            const op = JSON.parse(JSON.stringify(current));
             if (op.type === 'card-upsert' && op.payload && op.payload.parentCard && this.isTempId(op.payload.parentCard)) {
                 const parent = this.state.cards.get(op.payload.parentCard);
                 if (parent && parent.notionId) op.payload.parentCard = parent.notionId;
             }
 
             const originalKey = this.queueKey(op);
-            let createStarted = false;
+            const originalEntityId = this.queueEntityId(op);
+            let createdNotionId = null;
             try {
+                if (op.createAttempt && !op.payload.notionId) {
+                    const error = new Error('Create was interrupted. Review its Notion outcome before retrying.');
+                    error.createOutcomeUnknown = true;
+                    throw error;
+                }
                 if (op.type === 'deck-upsert') {
                     const props = NotionMapper.deckProps(op.payload);
                     if (op.payload.notionId) await API.updatePage(op.payload.notionId, props);
                     else {
                         const oldId = op.payload.id;
-                        createStarted = true;
-                        const res = await API.createPage(deckSource, props);
+                        const res = await API.createPage(deckSource, props, { beforeSend: () => beforeCreate(op) });
+                        createdNotionId = res.id;
                         op.payload.notionId = res.id;
                         op.payload.id = res.id;
-                        const current = this.state.decks.find(d => d.id === oldId || d.id === op.payload.id);
-                        await Storage.put('decks', { ...op.payload, ...current, id: res.id, notionId: res.id });
                         if (oldId && oldId !== res.id) {
                             await withQueueLock(async () => {
                                 await refreshQueue();
@@ -7694,8 +7643,8 @@ export const App = {
                     if (op.payload.notionId) await API.updatePage(op.payload.notionId, props);
                     else {
                         const oldId = op.payload.id;
-                        createStarted = true;
-                        const res = await API.createPage(cardSource, props);
+                        const res = await API.createPage(cardSource, props, { beforeSend: () => beforeCreate(op) });
+                        createdNotionId = res.id;
                         op.payload.notionId = res.id;
                         op.payload.id = res.id;
                         op.payload.syncId = res.id;
@@ -7715,17 +7664,13 @@ export const App = {
                     if (isClozeParent(op.payload)) {
                         op.payload._lastClozeReconcile = new Date().toISOString();
                     }
-                    const storedCards = await Storage.getAll('cards');
-                    const existingCard = storedCards.find(card => card.id === op.payload.id)
-                        || this.state.cards.get(op.payload.id) || this.cardByNotionId(op.payload.notionId);
-                    const acknowledged = existingCard
-                        ? {
-                            ...existingCard, notionId: op.payload.notionId, syncId: op.payload.syncId || existingCard.syncId,
-                            _notionRichText: op.payload._notionRichText
-                        }
-                        : op.payload;
-                    this.setCard(acknowledged);
-                    await Storage.put('cards', acknowledged);
+                    const acknowledged = await Storage.acknowledgeCard(op.payload.id, {
+                        notionId: op.payload.notionId,
+                        ...(op.payload.syncId ? { syncId: op.payload.syncId } : {}),
+                        _notionRichText: op.payload._notionRichText
+                    });
+                    if (acknowledged) this.setCard(acknowledged);
+                    else this.removeCard(op.payload.id);
                 }
                 if (op.type === 'card-delete' && op.payload.notionId) await API.archivePage(op.payload.notionId);
                 if (op.type === 'block-append' && op.payload.pageId) {
@@ -7746,16 +7691,23 @@ export const App = {
                 };
                 Storage.setMeta('lastQueueError', this.state.lastQueueError).catch(() => { });
                 op.retryCount = (op.retryCount || 0) + 1;
-                const uncertainCreate = createStarted && (!e.status || e.status >= 500);
+                const uncertainCreate = !!(e.createOutcomeUnknown || createdNotionId);
                 op.status = uncertainCreate || op.retryCount >= 5 ? 'failed' : 'pending';
                 op.uncertainCreate = uncertainCreate;
                 op.lastError = e?.message || String(e);
                 failed.push(op);
                 await withQueueLock(async () => {
                     await refreshQueue();
-                    const stored = this.state.queue.get(this.queueKey(op)) || this.state.queue.get(originalKey);
+                    const stored = this.state.queue.get(this.queueKey(op)) || this.state.queue.get(originalKey)
+                        || [...this.state.queue.values()].find(item => item.type.split('-')[0] === op.type.split('-')[0]
+                            && [originalEntityId, op.payload.id].includes(item.payload?.id));
                     if (stored && (stored.id === op.id || uncertainCreate)) {
                         Object.assign(stored, { retryCount: op.retryCount, status: op.status, lastError: op.lastError, uncertainCreate: op.uncertainCreate });
+                        if (createdNotionId) stored.createdNotionId = createdNotionId;
+                        if (!uncertainCreate) delete stored.createAttempt;
+                        await Storage.put('syncQueue', stored);
+                    } else if (stored && op.createAttempt && stored.createAttempt?.startedAt === op.createAttempt.startedAt) {
+                        delete stored.createAttempt;
                         await Storage.put('syncQueue', stored);
                     }
                 });
@@ -7814,6 +7766,10 @@ export const App = {
             op.payload._lastUpdated = Date.now();
         }
 
+        const attempted = replaced.find(([, existing]) => existing.createAttempt);
+        if (attempted) op.createAttempt = attempted[1].createAttempt;
+        const knownCreate = replaced.find(([, existing]) => existing.createdNotionId);
+        if (knownCreate) op.createdNotionId = knownCreate[1].createdNotionId;
         if (replaced.some(([, existing]) => existing.uncertainCreate)) {
             op.uncertainCreate = true;
             op.status = 'failed';
@@ -8253,10 +8209,12 @@ export const App = {
             }
             // Only pull when the queue is empty after any push attempt.
             if (wantsPull && this.state.queue.size === 0) {
-                await this.pullFromNotion();
-                this.state.lastPull = new Date().toISOString();
-                await Storage.put('meta', { key: 'lastPull', value: this.state.lastPull });
-                didWork = true;
+                const pullResult = await this.pullFromNotion();
+                if (pullResult.performed) {
+                    this.state.lastPull = new Date().toISOString();
+                    await Storage.put('meta', { key: 'lastPull', value: this.state.lastPull });
+                    didWork = true;
+                }
             }
             if (didWork) {
                 this.state.lastSync = new Date().toISOString();

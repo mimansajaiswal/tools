@@ -4,6 +4,19 @@
  */
 
 const API = {
+    pageIdFromInput(value) {
+        let candidate = String(value || '').trim();
+        if (/^https?:/i.test(candidate)) {
+            const url = new URL(candidate);
+            candidate = decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) || '');
+        }
+        const match = candidate.match(/(?:^|-)([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i);
+        if (!match) throw new Error('Enter a valid Notion page link or page ID');
+        const id = match[1].replace(/-/g, '').toLowerCase();
+        return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join('-');
+    },
+
+
     transportReady: (settings) => settings.useProxy !== true || !!settings.workerUrl,
     requestUrl: (target, settings) => {
         if (settings.useProxy !== true) return new URL(target);
@@ -15,7 +28,7 @@ const API = {
     /**
      * Make a request to Notion using the selected route
      */
-    request: async (method, endpoint, body = null) => {
+    request: async (method, endpoint, body = null, beforeSend = null) => {
         const settings = PetTracker.Settings.get();
         const { proxyToken, notionToken, notionOAuthData, authMode } = settings;
 
@@ -41,32 +54,45 @@ const API = {
             body = body ? JSON.stringify(body) : null;
         }
 
-        const res = await fetch(fetchUrl.toString(), { method, headers, body });
+        if (beforeSend) await beforeSend();
+        let res;
+        try {
+            res = await fetch(fetchUrl.toString(), { method, headers, body });
 
-        if (res.status === 429) {
-            const retryAfter = parseInt(res.headers.get('Retry-After') || '1', 10);
-            throw { status: 429, isRateLimit: true, retryAfter, message: `Rate limited. Retry after ${retryAfter}s` };
-        }
+            if (res.status === 429) {
+                const retryAfter = parseInt(res.headers.get('Retry-After') || '1', 10);
+                throw { status: 429, isRateLimit: true, retryAfter, message: `Rate limited. Retry after ${retryAfter}s` };
+            }
 
-        if (!res.ok) {
-            const txt = await res.text();
-            let errorMsg = `API Error ${res.status}`;
-            const isWorkerAuthError = res.status === 403 && txt.trim() === 'Unauthorized';
-            if (isWorkerAuthError) {
-                errorMsg = 'Worker rejected the request. Check the proxy token for this Worker.';
+            if (!res.ok) {
+                const txt = await res.text();
+                let errorMsg = `API Error ${res.status}`;
+                const isWorkerAuthError = res.status === 403 && txt.trim() === 'Unauthorized';
+                if (isWorkerAuthError) {
+                    errorMsg = 'Worker rejected the request. Check the proxy token for this Worker.';
+                }
+                try {
+                    const json = JSON.parse(txt);
+                    errorMsg = json.message || json.error?.message || errorMsg;
+                } catch (e) {
+                    if (!isWorkerAuthError && txt.length < 100) errorMsg += `: ${txt}`;
+                }
+                const error = new Error(errorMsg);
+                error.status = res.status;
+                throw error;
             }
-            try {
-                const json = JSON.parse(txt);
-                errorMsg = json.message || json.error?.message || errorMsg;
-            } catch (e) {
-                if (!isWorkerAuthError && txt.length < 100) errorMsg += `: ${txt}`;
+
+            const result = await res.json();
+            if (method === 'POST' && endpoint === '/pages' && (typeof result?.id !== 'string' || !result.id.trim())) {
+                throw new Error('Notion returned no page ID. Check whether the page was created.');
             }
-            const error = new Error(errorMsg);
-            error.status = res.status;
+            return result;
+        } catch (error) {
+            if (method === 'POST' && endpoint === '/pages') {
+                error.createOutcomeUnknown = !res || res.ok || res.status >= 500;
+            }
             throw error;
         }
-
-        return res.json();
     },
 
     /**
@@ -98,14 +124,14 @@ const API = {
     /**
      * Create a page (record) in a data source (2025-09-03 API)
      */
-    createPage: async (dataSourceId, properties, children = []) => {
+    createPage: async (dataSourceId, properties, children = [], { beforeSend = null } = {}) => {
         const body = {
             parent: { type: 'data_source_id', data_source_id: dataSourceId },
             properties
         };
         if (children.length > 0) body.children = children;
 
-        return API.request('POST', '/pages', body);
+        return API.request('POST', '/pages', body, beforeSend);
     },
 
     /**

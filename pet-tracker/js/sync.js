@@ -272,6 +272,22 @@ const Sync = {
         await Sync.run(true);
     },
 
+    resolveCreate: async (id, { pageInput = null, confirmedAbsent = false } = {}) => {
+        const item = await PetTracker.DB.get(PetTracker.STORES.SYNC_QUEUE, id);
+        if (!item?.uncertainCreate) throw new Error('This create no longer needs review');
+        if (confirmedAbsent) return PetTracker.SyncQueue.resolveCreate(id, { confirmedAbsent: true });
+        const source = Sync.getDataSourceId(item.store, PetTracker.Settings.get());
+        const pageId = PetTracker.API.pageIdFromInput(pageInput);
+        const page = await PetTracker.API.getPage(pageId);
+        const normalize = value => String(value || '').replace(/-/g, '').toLowerCase();
+        if (page.object !== 'page' || page.archived || page.in_trash || !source
+            || normalize(page.parent?.data_source_id) !== normalize(source)) {
+            throw new Error('Choose an active page from the configured Notion data source');
+        }
+        if (source !== Sync.getDataSourceId(item.store, PetTracker.Settings.get())) throw new Error('Notion settings changed. Review the page again.');
+        await PetTracker.SyncQueue.resolveCreate(id, { notionId: page.id });
+    },
+
     // Store processing order - entities must be synced in dependency order
     // Parents must sync before children that reference them via relations
     storeOrder: [
@@ -441,13 +457,19 @@ const Sync = {
         let lastError = null;
 
         for (const queued of sorted) {
-            const op = await PetTracker.SyncQueue.claim(queued);
+            let op;
+            try {
+                op = await PetTracker.SyncQueue.claim(queued);
+            } catch (error) {
+                failCount++;
+                lastError = error;
+                continue;
+            }
             if (!op) continue;
-            op.createStarted = false;
             try {
                 await Sync.waitForRateLimit();
                 const result = await Sync.processOperation(op);
-                await PetTracker.SyncQueue.complete(op.id, op.revision || 0);
+                if (!result?.queueAcknowledged) await PetTracker.SyncQueue.complete(op.id, op.revision || 0);
                 successCount++;
 
                 // If this was a create, propagate the new notionId to dependent queue items
@@ -473,18 +495,21 @@ const Sync = {
                     if (!current) return;
                     current.inFlight = false;
                     // An interrupted create may already exist remotely. Keep its latest payload for inspection.
-                    if (op.createStarted && (!e.status || e.status >= 500)) {
+                    if (e.createOutcomeUnknown || e.createdNotionId) {
                         current.status = 'failed';
                         current.uncertainCreate = true;
+                        if (e.createdNotionId) current.createdNotionId = e.createdNotionId;
                         current.error = `Create outcome unknown. Check Notion before retrying. ${e.message}`;
                         await PetTracker.DB.put(PetTracker.STORES.SYNC_QUEUE, current);
                         return;
                     }
+                    delete current.createAttempt;
                     if ((current.revision || 0) !== (op.revision || 0)) {
                         await PetTracker.DB.put(PetTracker.STORES.SYNC_QUEUE, current);
                         return;
                     }
                     op.inFlight = false;
+                    delete op.createAttempt;
                     if (e.isRetryable) {
                         // Dependency retries should not be hard-capped.
                         if (e.isDependency) {
@@ -540,7 +565,7 @@ const Sync = {
                     return { skipped: true };
                 }
                 if (record.notionId) {
-                    console.log(`[Sync] Skipping create for already-synced local record: ${store}:${recordId}`);
+                    if (!record.synced) await Sync.processOperation({ ...op, type: 'update' });
                     return { notionId: record.notionId, skipped: true };
                 }
                 const payload = store === 'events'
@@ -551,20 +576,19 @@ const Sync = {
                     : data;
 
                 const properties = await Sync.toNotionProperties(store, payload);
-                op.createStarted = true;
-                const result = await PetTracker.API.createPage(dataSourceId, properties);
-
-                const acknowledged = await PetTracker.DB.modify(storeConstant, recordId, current => {
-                    const unchanged = JSON.stringify(current) === JSON.stringify(record);
-                    current.notionId = result.id;
-                    current.synced = unchanged;
-                    if (unchanged && Array.isArray(payload?.media)) current.media = payload.media;
-                    if (unchanged && Array.isArray(payload?.photo)) current.photo = payload.photo;
-                    return current;
+                const result = await PetTracker.API.createPage(dataSourceId, properties, [], {
+                    beforeSend: () => PetTracker.SyncQueue.markCreateAttempt(op)
                 });
+                let acknowledged;
+                try {
+                    acknowledged = await PetTracker.SyncQueue.acknowledgeCreate(op, result.id, record, payload);
+                } catch (error) {
+                    error.createdNotionId = result.id;
+                    throw error;
+                }
                 if (acknowledged?.synced) await Sync.cleanupUploadedLocalBlobsForRecord(store, acknowledged);
                 // Return notionId so caller can propagate to dependent queue items
-                return { notionId: result.id };
+                return { notionId: result.id, queueAcknowledged: true };
             }
 
             case 'update': {

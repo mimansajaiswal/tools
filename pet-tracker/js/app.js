@@ -2328,10 +2328,20 @@ const App = {
                         <p class="text-xs text-earth-metal truncate">${PetTracker.UI.escapeHtml(item.status)} // ${item.retryCount || 0} retries // ${PetTracker.UI.escapeHtml(App.formatQueueDate(item.lastAttempt || item.createdAt))}</p>
                         <p class="text-xs text-charcoal truncate mt-1"><span class="font-mono uppercase text-earth-metal">Record</span> ${PetTracker.UI.escapeHtml(label)}</p>
                         ${item.error ? `<p class="text-xs text-muted-pink mt-1 break-words">${PetTracker.UI.escapeHtml(item.error)}</p>` : ''}
+                        ${item.uncertainCreate ? `
+                            <div class="mt-3 space-y-2">
+                                <p class="text-xs text-charcoal">Check Notion for this record before sending another create.</p>
+                                <label class="block text-xs">Existing Notion page link or ID
+                                    <input id="createPage_${item.id}" value="${PetTracker.UI.escapeHtml(item.createdNotionId || '')}" class="w-full border border-oatmeal p-2 mt-1 text-charcoal bg-white-linen" />
+                                </label>
+                                <button onclick="App.resolveCreateFound('${item.id}')" class="btn-secondary px-3 py-2 text-xs">Use existing page</button>
+                                <button onclick="App.resolveCreateAbsent('${item.id}')" class="btn-secondary px-3 py-2 text-xs">I checked; no page was created</button>
+                            </div>
+                        ` : ''}
                         ${notionId ? `<a href="${PetTracker.UI.escapeHtml(App.notionPageUrl(notionId))}" target="_blank" rel="noopener" class="text-xs text-dull-purple underline mt-1 inline-flex items-center gap-1"><i data-lucide="external-link" class="w-3 h-3"></i>Notion page</a>` : ''}
                     </div>
                     <div class="flex gap-1 flex-shrink-0">
-                    ${item.status === 'failed' || item.status === 'pending' ? `
+                    ${!item.uncertainCreate && (item.status === 'failed' || item.status === 'pending') ? `
                         <button onclick="App.retryQueueItem('${item.id}')" class="p-1 text-earth-metal hover:text-dull-purple" title="Retry">
                             <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                         </button>
@@ -2380,6 +2390,30 @@ const App = {
         } catch (_) {
             return String(value);
         }
+    },
+
+    resolveCreateFound: async id => {
+        try {
+            await PetTracker.Sync.resolveCreate(id, { pageInput: document.getElementById(`createPage_${id}`)?.value });
+            PetTracker.UI.toast('Existing page linked. Latest changes are queued.', 'success');
+            await App.showSyncQueue();
+            await PetTracker.Sync.updatePendingCount();
+        } catch (error) {
+            PetTracker.UI.toast(error.message, 'error');
+        }
+    },
+
+    resolveCreateAbsent: id => {
+        PetTracker.UI.confirm('Only continue if you checked Notion and no page was created. The next sync can create a new page. If the record was deleted locally, it will stay deleted.', async () => {
+            try {
+                await PetTracker.Sync.resolveCreate(id, { confirmedAbsent: true });
+                PetTracker.UI.toast('Create outcome resolved.', 'success');
+                await App.showSyncQueue();
+                await PetTracker.Sync.updatePendingCount();
+            } catch (error) {
+                PetTracker.UI.toast(error.message, 'error');
+            }
+        });
     },
 
     retryQueueItem: async (id) => {

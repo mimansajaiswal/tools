@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pet-tracker-v21';
+const CACHE_NAME = 'pet-tracker-v22';
 const STATIC_ASSETS = [
     './',
     './index.html',

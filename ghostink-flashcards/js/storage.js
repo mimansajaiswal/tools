@@ -314,6 +314,68 @@ export const Storage = {
         });
     },
 
+    async remapIds({ deckIdMap = {}, cardIdMap = {} } = {}) {
+        await this.ensureReady();
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction(['decks', 'cards', 'syncQueue'], 'readwrite');
+            const stores = Object.fromEntries(['decks', 'cards', 'syncQueue'].map(name => [name, tx.objectStore(name)]));
+            const requests = Object.fromEntries(Object.entries(stores).map(([name, store]) => [name, store.getAll()]));
+            let result;
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('ID mapping aborted'));
+            tx.oncomplete = () => resolve(result);
+            requests.syncQueue.onsuccess = () => {
+                const mapPayload = payload => {
+                    if (!payload) return;
+                    const mappedId = deckIdMap[payload.id] || cardIdMap[payload.id];
+                    if (mappedId) {
+                        payload.id = mappedId;
+                        payload.notionId = mappedId;
+                    }
+                    if (deckIdMap[payload.deckId]) payload.deckId = deckIdMap[payload.deckId];
+                    for (const key of ['parentCard', 'dyRootCard', 'dyPrevCard', 'dyNextCard', 'pageId']) {
+                        if (cardIdMap[payload[key]]) payload[key] = cardIdMap[payload[key]];
+                    }
+                    if (Array.isArray(payload.subCards)) payload.subCards = payload.subCards.map(id => cardIdMap[id] || id);
+                };
+                result = Object.fromEntries(Object.entries(requests).map(([name, request]) => [name, request.result]));
+                for (const name of ['decks', 'cards']) {
+                    for (const record of result[name]) {
+                        const original = JSON.stringify(record), oldId = record.id;
+                        mapPayload(record);
+                        if (JSON.stringify(record) !== original) {
+                            if (oldId !== record.id) stores[name].delete(oldId);
+                            stores[name].put(record);
+                        }
+                    }
+                }
+                for (const op of result.syncQueue) {
+                    const original = JSON.stringify(op);
+                    mapPayload(op.payload);
+                    if (JSON.stringify(op) !== original) stores.syncQueue.put(op);
+                }
+            };
+        });
+    },
+
+    async acknowledgeCard(id, metadata) {
+        await this.ensureReady();
+        return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('cards', 'readwrite');
+            const store = tx.objectStore('cards');
+            const request = store.get(id);
+            let record = null;
+            tx.oncomplete = () => resolve(record);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('Card acknowledgment aborted'));
+            request.onsuccess = () => {
+                if (!request.result) return;
+                record = { ...request.result, ...metadata };
+                store.put(record);
+            };
+        });
+    },
+
     async put(store, value) {
         await this.ensureReady();
         if (store === 'cards') {
@@ -333,7 +395,7 @@ export const Storage = {
         return new Promise((resolve, reject) => {
             const tx = this.db.transaction(store, 'readwrite');
             const req = tx.objectStore(store).put(value);
-            req.onsuccess = resolve;
+            tx.oncomplete = () => resolve(value);
             req.onerror = () => reject(new Error(`Failed to put in ${store}: ${req.error?.message || 'Unknown error'}`));
             tx.onerror = () => reject(new Error(`Transaction failed for ${store}: ${tx.error?.message || 'Unknown error'}`));
             tx.onabort = () => reject(new Error(`Transaction aborted for ${store}`));

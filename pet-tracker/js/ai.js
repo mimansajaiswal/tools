@@ -345,30 +345,25 @@ Parse the following input:`;
             const result = await AI.callProvider(input);
             if (AI.state.inputText !== input) return;
 
-            // Merge with existing entries, preserving edited ones
-            result.entries.forEach((entry, index) => {
-                entry._id = `ai_${Date.now()}_${index}`;
-                entry._isNew = true;
+            const previous = [...AI.state.entries];
+            const consumed = new Set();
+            result.entries.forEach(entry => {
                 entry.status = AI.normalizeStatus(entry.status);
                 entry.attachments = AI.normalizeAttachmentRefs(entry.attachments || entry.attachmentRefs);
-
-                if (AI.state.entries.some(e => (AI.state.editedEntries.has(e._id) || AI.state.deletedEntries.has(e._id))
-                    && e.petName === entry.petName && e.eventType === entry.eventType && e.date === entry.date)) return;
-                // Check if we already have a similar entry that was edited
-                const existingIndex = AI.state.entries.findIndex(e =>
-                    !AI.state.editedEntries.has(e._id) &&
-                    e.petName === entry.petName &&
-                    e.eventType === entry.eventType &&
-                    e.date === entry.date
-                );
-
-                if (existingIndex >= 0) {
-                    // Replace unedited matching entry
-                    AI.state.entries[existingIndex] = entry;
+                entry._sourceSignature = AI.providerEntrySignature(entry);
+                const existing = previous.find(candidate => !consumed.has(candidate)
+                    && (candidate._sourceSignature || AI.providerEntrySignature(candidate)) === entry._sourceSignature);
+                if (existing) {
+                    consumed.add(existing);
+                    if (AI.state.editedEntries.has(existing._id) || AI.state.deletedEntries.has(existing._id)) return;
+                    entry._id = existing._id;
+                    if (existing._eventId) entry._eventId = existing._eventId;
+                    AI.state.entries[AI.state.entries.indexOf(existing)] = entry;
                 } else {
-                    // Add new entry
+                    entry._id = `ai_${PetTracker.generateId()}`;
                     AI.state.entries.push(entry);
                 }
+                entry._isNew = true;
             });
 
             await AI.persistReview();
@@ -408,6 +403,18 @@ Parse the following input:`;
         }
     },
 
+    providerEntrySignature: entry => {
+        const normalized = {
+            ...entry,
+            status: AI.normalizeStatus(entry.status),
+            attachments: AI.normalizeAttachmentRefs(entry.attachments || entry.attachmentRefs)
+        };
+        const fields = ['petName', 'eventType', 'title', 'date', 'time', 'endDate', 'status',
+            'severityLabel', 'notes', 'value', 'unit', 'durationMinutes', 'tags', 'attachments',
+            'provider', 'cost', 'costCategory', 'costCurrency', 'todoistTaskId'];
+        return JSON.stringify(fields.map(field => normalized[field] ?? null));
+    },
+
     /**
      * Mark entry as edited (frozen from re-parsing)
      */
@@ -421,6 +428,8 @@ Parse the following input:`;
      * Mark entry as deleted
      */
     markDeleted: (entryId) => {
+        const entry = AI.state.entries.find(item => item._id === entryId);
+        if (entry && !entry._sourceSignature) entry._sourceSignature = AI.providerEntrySignature(entry);
         AI.state.deletedEntries.add(entryId);
         AI.persistReview().catch(console.error);
         AI.renderEntries();
@@ -711,6 +720,7 @@ Parse the following input:`;
         const notesEl = document.getElementById(`aiEditNotes_${entryId}`);
         const attachmentsEl = document.getElementById(`aiEditAttachments_${entryId}`);
 
+        if (!entry._sourceSignature) entry._sourceSignature = AI.providerEntrySignature(entry);
         if (titleEl) entry.title = titleEl.value.trim();
         if (notesEl) entry.notes = notesEl.value.trim();
         if (attachmentsEl) entry.attachments = AI.normalizeAttachmentRefs(attachmentsEl.value);
@@ -818,6 +828,7 @@ Parse the following input:`;
                         entry._fromQueue = item.id;
                         entry.status = AI.normalizeStatus(entry.status);
                         entry.attachments = AI.normalizeAttachmentRefs(entry.attachments || entry.attachmentRefs);
+                        entry._sourceSignature = AI.providerEntrySignature(entry);
                         if (!AI.state.entries.some(e => e._id === entry._id)) AI.state.entries.push(entry);
                     });
 
